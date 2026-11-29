@@ -169,6 +169,7 @@ builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<ITokenService, TokenService>();
 builder.Services.AddScoped<IPaymentsServices, PaymentsServices>();
 builder.Services.AddScoped<IOrderService, OrderService>();
+builder.Services.AddHostedService<OrderStatusAutoUpdaterService>();
 // =====================================================
 // CONTROLLERS + SWAGGER
 // =====================================================

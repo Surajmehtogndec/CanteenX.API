@@ -13,5 +13,7 @@
      public virtual Order Order { get; set; } = null!;
      public virtual ICollection<OrderItems> OrderItems { get; set; }
               = new List<OrderItems>();
+     public virtual OrderTracking? OrderTracking { get; set; }
+
     }
 }

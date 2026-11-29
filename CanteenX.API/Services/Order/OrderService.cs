@@ -242,7 +242,7 @@ namespace CanteenX.API.Services
       
             return await _context.Orders
             .AsNoTracking()
-            .Where(x => x.UserId == userId)
+            .Where(x => x.UserId == userId && x.IsActive== true)
             .OrderByDescending(x => x.CreatedAt)
             .Select(order => new OrderDetailsResponseDto
             {
@@ -307,6 +307,53 @@ namespace CanteenX.API.Services
             await _context.SaveChangesAsync(cancellationToken);
 
             return true;
+        }
+
+        public async Task<(bool Success, string Message)> DeleteOrderAsync(int orderId, string userId,CancellationToken cancellationToken = default)
+        {
+            var order = await _context.Orders
+            .FirstOrDefaultAsync(x => x.OrderId == orderId && x.UserId == userId && x.IsActive,
+            cancellationToken);
+
+
+            if (order == null)
+                return (false, "Order not found or already deleted.");
+
+
+            if (string.Equals(order.OrderStatus, "Preparing", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(order.OrderStatus, "Ready", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, "Active orders currently being prepared cannot be deleted.");
+            }
+            order.IsActive = false;
+            order.UpdatedAt = DateTime.UtcNow;
+
+
+            await _context.SaveChangesAsync(cancellationToken);
+            return (true, "Order deleted successfully.");
+
+        }
+
+        public async Task<List<OrderTrackingDto>> GetOrderTrackingAsync(int orderId,string userId,CancellationToken cancellationToken = default)
+        {
+            return await _context.OrderTrackings
+                .AsNoTracking()
+                .Where(t => t.OrderId == orderId
+                         && t.Order.UserId == userId
+                         && t.Order.IsActive)
+                .Select(t => new OrderTrackingDto
+                {
+                    TrackingId = t.TrackingId,
+                    OrderId = t.OrderId,
+                    CanteenOrderId = t.CanteenOrderId,
+                    CurrentStage = t.CurrentStage,
+                    EstimatedReadyAt = t.EstimatedReadyAt,
+                    PlacedAt = t.PlacedAt,
+                    PreparingAt = t.PreparingAt,
+                    ReadyAt = t.ReadyAt,
+                    PickedUpAt = t.PickedUpAt
+                })
+                .ToListAsync(cancellationToken);
         }
     }
 }

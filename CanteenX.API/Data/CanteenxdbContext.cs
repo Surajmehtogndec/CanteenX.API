@@ -26,6 +26,7 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
     public virtual DbSet<OrderItems> OrderItems { get; set; }
     public virtual DbSet<Order> Orders { get; set; }
     public virtual DbSet<Payments> Payments { get; set; }
+    public virtual DbSet<OrderTracking> OrderTrackings { get; set; }
     public virtual DbSet<RefreshToken> RefreshTokens { get; set; }
    
 
@@ -240,6 +241,9 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
             entity.Property(e => e.UpdatedAt)
                 .HasColumnType("datetime");
 
+            entity.Property(e => e.IsActive)
+            .HasDefaultValueSql("'1'");
+
 
             // Order -> ApplicationUser
             entity.HasOne(e => e.User)
@@ -390,10 +394,63 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
         });
 
 
+        modelBuilder.Entity<OrderTracking>(entity =>
+        {
+            entity.HasKey(e => e.TrackingId).HasName("PRIMARY");
+            entity.ToTable("order_tracking");
+
+            entity.HasIndex(e => e.OrderId, "IX_OrderTracking_OrderId");
+
+            entity.HasIndex(e => e.CurrentStage, "IX_OrderTracking_Stage");
+
+            entity.HasIndex(e => e.CanteenOrderId, "UQ_OrderTracking_CanteenOrder")
+                .IsUnique();
+
+            entity.Property(e => e.TrackingId)
+            .HasColumnType("int(11)");
+
+            entity.Property(e => e.OrderId)
+             .HasColumnType("int(11)");
+
+            entity.Property(e => e.CanteenOrderId)
+            .HasColumnType("int(11)");
+
+            entity.Property(e => e.CurrentStage)
+            .HasMaxLength(30)
+            .HasDefaultValueSql("'Order Placed'");
+
+            entity.Property(e => e.EstimatedReadyAt)
+            .HasColumnType("datetime");
+
+            entity.Property(e => e.PlacedAt)
+            .HasColumnType("datetime");
+
+            entity.Property(e => e.PreparingAt)
+             .HasColumnType("datetime");
+
+            entity.Property(e => e.ReadyAt)
+            .HasColumnType("datetime");
+
+            entity.Property(e => e.PickedUpAt)
+             .HasColumnType("datetime");
+
+            entity.Property(e => e.UpdatedAt)
+              .HasColumnType("datetime");
 
 
+            entity.HasOne(d => d.Order)
+             .WithMany(p => p.OrderTrackings)
+             .HasForeignKey(d => d.OrderId)
+             .OnDelete(DeleteBehavior.Cascade)
+             .HasConstraintName("FK_OrderTracking_Orders");
 
+            entity.HasOne(d => d.CanteenOrder)
+             .WithOne(p => p.OrderTracking)
+             .HasForeignKey<OrderTracking>(d => d.CanteenOrderId)
+             .OnDelete(DeleteBehavior.Cascade)
+             .HasConstraintName("FK_OrderTracking_CanteenOrders");
 
+        });
         OnModelCreatingPartial(modelBuilder);
     }
 

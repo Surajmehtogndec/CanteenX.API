@@ -14,6 +14,8 @@ namespace CanteenX.API.Services.Order
 
         // Cancel an eligible order
         Task<bool> CancelOrderAsync(int orderId,string userId,CancellationToken cancellationToken = default);
+        Task<(bool Success, string Message)> DeleteOrderAsync(int orderId,string userId,CancellationToken cancellationToken = default);
+        Task<List<OrderTrackingDto>> GetOrderTrackingAsync(int orderId,string userId,CancellationToken cancellationToken = default);
 
 
     }

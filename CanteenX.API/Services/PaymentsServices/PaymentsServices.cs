@@ -154,6 +154,7 @@ namespace CanteenX.API.Services.PaymentsServices
             var payment = await _context.Payments
                 .Include(x => x.Order)
                 .ThenInclude(o => o.CanteenOrders)
+                .ThenInclude(o => o.OrderTracking)
                 .FirstOrDefaultAsync(
                     x => x.OrderId == request.OrderId &&
                          x.RazorPayOrderId == request.RazorPayOrderId &&
@@ -254,12 +255,13 @@ namespace CanteenX.API.Services.PaymentsServices
             {
                 throw new InvalidOperationException("Payment amount or currency mismatch.");
             }
+            var nowUtc = DateTime.UtcNow;
 
             // Update payment record
             payment.RazorpayPaymentId = request.RazorpayPaymentId;
             payment.PaymentMethod = paymentMethod;
             payment.PaymentStatus = razorpayStatus;
-            payment.UpdatedAt = DateTime.UtcNow;
+            payment.UpdatedAt = nowUtc;
 
             // Mark order paid only when Razorpay confirms capture
             if (razorpayStatus == "captured")
@@ -270,10 +272,31 @@ namespace CanteenX.API.Services.PaymentsServices
                 payment.Order.OrderStatus = "Confirmed";
                 payment.Order.UpdatedAt = DateTime.UtcNow;
 
+                var existingTrackedIds = payment.Order.OrderTrackings
+                    .Select(t => t.CanteenOrderId)
+                    .ToHashSet();
+
+
                 foreach (var canteenOrder in payment.Order.CanteenOrders)
                 {
                     canteenOrder.OrderStatus = "Confirmed";
                     canteenOrder.UpdatedAt = DateTime.UtcNow;
+
+                    if (!existingTrackedIds.Contains(canteenOrder.CanteenOrderId))
+                    {
+                        await _context.OrderTrackings.AddAsync(new OrderTracking
+                        {
+                            OrderId = payment.Order.OrderId,
+                            CanteenOrderId = canteenOrder.CanteenOrderId,
+                            CurrentStage = "Order Placed",
+                            PlacedAt = nowUtc,
+                            EstimatedReadyAt = nowUtc.AddMinutes(15),
+                            PreparingAt = null,
+                            ReadyAt = null,
+                            PickedUpAt = null,
+                            UpdatedAt = nowUtc
+                        });
+                    }
                 }
                 await _context.SaveChangesAsync(cancellationToken);
                 return MapPaymentResponse(payment);

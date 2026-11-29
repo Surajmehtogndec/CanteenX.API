@@ -153,9 +153,7 @@ namespace CanteenX.API.Controllers
 
 
         [HttpPatch("{orderId:int}/cancel")]
-        public async Task<IActionResult> CancelOrder(
-            int orderId,
-            CancellationToken cancellationToken)
+        public async Task<IActionResult> CancelOrder(int orderId,CancellationToken cancellationToken)
         {
             if (orderId <= 0)
                 return BadRequest(new
@@ -195,6 +193,34 @@ namespace CanteenX.API.Controllers
             });
 
 
+        }
+
+        [HttpDelete("{orderId:int}")]
+        public async Task<IActionResult> DeleteOrder(int orderId,CancellationToken cancellationToken)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var (success, message) = await _orderService.DeleteOrderAsync(orderId, userId, cancellationToken);
+
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+
+        [HttpGet("{orderId:int}/tracking")]
+        public async Task<IActionResult> GetOrderTracking(int orderId, CancellationToken cancellationToken)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var trackingData = await _orderService.GetOrderTrackingAsync(orderId, userId, cancellationToken);
+
+            return Ok(new { success = true, data = trackingData });
         }
 
 
