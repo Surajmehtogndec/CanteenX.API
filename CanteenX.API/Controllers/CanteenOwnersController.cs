@@ -89,5 +89,44 @@ namespace CanteenX.API.Controllers
                 return StatusCode(500, new { success = false, message = "Internal server error: " + ex.Message });
             }
         }
+
+        [HttpGet("dashboard")]
+        public async Task<IActionResult> GetDashboard(CancellationToken cancellationToken)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var dashboard = await _canteenOwnerService.GetDashboardAsync(userId, cancellationToken);
+            if (dashboard == null)
+                return NotFound(new { success = false, message = "Canteen profile not found." });
+
+            return Ok(new { success = true, data = dashboard });
+        }
+        [HttpGet("transactions")]
+        public async Task<IActionResult> GetTransactions(
+         [FromQuery] string? paymentStatus = null,
+         [FromQuery] string? search = null,
+         [FromQuery] int page = 1,
+         [FromQuery] int pageSize = 10,
+         CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var result = await _canteenOwnerService.GetTransactionsAsync(
+                userId,
+                paymentStatus,
+                search,
+                page,
+                pageSize,
+                cancellationToken);
+
+            if (result == null)
+                return NotFound(new { success = false, message = "Canteen not found." });
+
+            return Ok(new { success = true, data = result });
+        }
     }
 }

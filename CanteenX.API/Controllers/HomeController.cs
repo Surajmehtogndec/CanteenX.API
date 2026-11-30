@@ -75,5 +75,26 @@ namespace CanteenX.API.Controllers
             }
         }
 
+
+        [HttpGet("canteen/{canteenId:int}")]
+        public async Task<IActionResult> GetMenusByCanteen(int canteenId, CancellationToken cancellationToken)
+        {
+            try
+            {
+                
+                if (canteenId <= 0)
+                    return BadRequest(new { success = false, message = "Invalid canteen ID." });
+
+                var items = await _homeService.GetMenusByCanteenIdAsync(canteenId, cancellationToken);
+
+                return Ok(items);
+            }
+            catch (Exception)
+            {
+                return StatusCode(500, "An error occurred while fetching menu items.");
+            }
+           
+        }
+
     }
 }

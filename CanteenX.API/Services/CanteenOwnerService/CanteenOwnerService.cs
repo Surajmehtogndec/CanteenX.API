@@ -140,5 +140,335 @@ namespace CanteenX.API.Services.CanteenOwnerService
             return profile;
         }
 
+
+        public async Task<CanteenOwnerDashboardDto?> GetDashboardAsync(string ownerUserId,CancellationToken cancellationToken = default)
+        {
+            var canteen = await _context.Canteens
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.UserId == ownerUserId, cancellationToken);
+
+            if (canteen == null)
+                return null;
+
+            int canteenId = canteen.CanteenId;
+
+            static decimal ParseAmount(object? value) =>
+                value != null && decimal.TryParse(
+                    value.ToString(),
+                    System.Globalization.NumberStyles.Any,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var amount)
+                    ? amount
+                    : 0m;
+
+            // IST (UTC + 5:30) ke hisaab se aaj ki start timing
+            var nowUtc = DateTime.UtcNow;
+            var todayIst = nowUtc.AddMinutes(330).Date;
+            var todayStartUtc = todayIst.AddMinutes(-330);
+
+            // 1. Menu stats
+            var menuStats = await _context.MenuItems
+                .AsNoTracking()
+                .Where(m => m.CanteenId == canteenId)
+                .Select(m => new { IsAvailable = m.IsAvailable == true })
+                .ToListAsync(cancellationToken);
+
+            int totalMenuItems = menuStats.Count;
+            int availableMenuItems = menuStats.Count(m => m.IsAvailable);
+
+            // 2. Paid & Active CanteenOrders (Subtotal string hone ki wajah se C# mein parse/sum kiya hai)
+            var paidOrders = await _context.CanteenOrders
+                .AsNoTracking()
+                .Where(co => co.CanteenId == canteenId
+                          && co.Order.IsActive
+                          && co.Order.PaymentStatus == "Paid")
+                .Select(co => new
+                {
+                    co.Subtotal,
+                    co.CreatedAt
+                })
+                .ToListAsync(cancellationToken);
+
+            decimal totalRevenue = paidOrders.Sum(co => ParseAmount(co.Subtotal));
+            decimal todayRevenue = paidOrders
+                .Where(co => co.CreatedAt >= todayStartUtc)
+                .Sum(co => ParseAmount(co.Subtotal));
+            int todayOrdersCount = paidOrders.Count(co => co.CreatedAt >= todayStartUtc);
+
+            // 3. Live Kitchen & Ready Queue (Order Placed / Preparing / Ready)
+            var liveTrackings = await _context.OrderTrackings
+                .AsNoTracking()
+                .Where(t => t.CanteenOrder.CanteenId == canteenId
+                         && t.Order.IsActive
+                         && t.Order.PaymentStatus == "Paid"
+                         && t.CurrentStage != "Picked Up")
+                .OrderBy(t => t.PlacedAt)
+                .Select(t => new
+                {
+                    t.OrderId,
+                    t.CanteenOrderId,
+                    t.CanteenOrder.Subtotal,
+                    t.CurrentStage,
+                    t.PlacedAt,
+                    t.EstimatedReadyAt,
+                    Items = t.CanteenOrder.OrderItems.Select(oi => new
+                    {
+                        oi.ItemName,
+                        oi.Quantity
+                    }).ToList()
+                })
+                .ToListAsync(cancellationToken);
+
+            var liveOrders = liveTrackings.Select(t => new DashboardLiveOrderDto
+            {
+                OrderId = t.OrderId,
+                CanteenOrderId = t.CanteenOrderId,
+                SubTotal = ParseAmount(t.Subtotal),
+                CurrentStage = t.CurrentStage,
+                PlacedAt = t.PlacedAt,
+                EstimatedReadyAt = t.EstimatedReadyAt,
+                TotalQuantity = t.Items.Sum(i => i.Quantity),
+                ItemsSummary = string.Join(", ", t.Items.Select(i => $"{i.ItemName} x{i.Quantity}"))
+            }).ToList();
+
+            // 4. Top 5 Selling Items
+            var paidOrderItems = await _context.OrderItems
+                .AsNoTracking()
+                .Where(oi => oi.CanteenOrder.CanteenId == canteenId
+                          && oi.CanteenOrder.Order.IsActive
+                          && oi.CanteenOrder.Order.PaymentStatus == "Paid")
+                .Select(oi => new
+                {
+                    oi.MenuItemId,
+                    oi.ItemName,
+                    oi.Quantity,
+                    oi.SubTotal
+                })
+                .ToListAsync(cancellationToken);
+
+            var topSellingItems = paidOrderItems
+                .GroupBy(oi => new { oi.MenuItemId, oi.ItemName })
+                .Select(g => new TopSellingItemDto
+                {
+                    MenuItemId = g.Key.MenuItemId,
+                    ItemName = g.Key.ItemName,
+                    TotalSoldQty = g.Sum(x => x.Quantity),
+                    TotalRevenue = g.Sum(x => ParseAmount(x.SubTotal))
+                })
+                .OrderByDescending(x => x.TotalSoldQty)
+                .Take(5)
+                .ToList();
+
+            // 5. Recent 8 Orders
+            var recentTrackingRows = await _context.OrderTrackings
+                .AsNoTracking()
+                .Where(t => t.CanteenOrder.CanteenId == canteenId
+                         && t.Order.IsActive
+                         && t.Order.PaymentStatus == "Paid")
+                .OrderByDescending(t => t.PlacedAt)
+                .Take(8)
+                .Select(t => new
+                {
+                    t.OrderId,
+                    t.CanteenOrderId,
+                    ItemCount = t.CanteenOrder.OrderItems.Sum(i => i.Quantity),
+                    t.CanteenOrder.Subtotal,
+                    t.CurrentStage,
+                    t.PlacedAt
+                })
+                .ToListAsync(cancellationToken);
+
+            var recentOrders = recentTrackingRows.Select(t => new DashboardRecentOrderDto
+            {
+                OrderId = t.OrderId,
+                CanteenOrderId = t.CanteenOrderId,
+                ItemCount = t.ItemCount,
+                SubTotal = ParseAmount(t.Subtotal),
+                CurrentStage = t.CurrentStage,
+                CreatedAt = t.PlacedAt
+            }).ToList();
+
+            return new CanteenOwnerDashboardDto
+            {
+                CanteenId = canteen.CanteenId,
+                CanteenName = canteen.CanteenName,
+                IsActive = canteen.IsActive ?? false,
+                TodayRevenue = todayRevenue,
+                TotalRevenue = totalRevenue,
+                TodayOrdersCount = todayOrdersCount,
+                ActiveOrdersCount = liveOrders.Count,
+                ReadyForPickupCount = liveOrders.Count(o => o.CurrentStage == "Ready"),
+                TotalMenuItems = totalMenuItems,
+                AvailableMenuItems = availableMenuItems,
+                LiveOrders = liveOrders,
+                TopSellingItems = topSellingItems,
+                RecentOrders = recentOrders
+            };
+        }
+
+
+        public async Task<CanteenTransactionsResponseDto?> GetTransactionsAsync(
+            string ownerUserId,
+            string? paymentStatus = null,
+            string? search = null,
+            int page = 1,
+            int pageSize = 10,
+            CancellationToken cancellationToken = default)
+        {
+            var canteen = await _context.Canteens
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.UserId == ownerUserId, cancellationToken);
+
+            if (canteen == null)
+                return null;
+
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 5, 5000);
+
+            static decimal ParseAmount(string? value) =>
+                !string.IsNullOrWhiteSpace(value) && decimal.TryParse(
+                    value,
+                    System.Globalization.NumberStyles.Any,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var amount)
+                    ? amount
+                    : 0m;
+
+            // 1. Summary KPIs
+            var todayStartUtc = DateTime.UtcNow.AddMinutes(330).Date.AddMinutes(-330);
+
+            var summaryRows = await _context.CanteenOrders
+                .AsNoTracking()
+                .Where(co => co.CanteenId == canteen.CanteenId && co.Order.IsActive)
+                .Select(co => new
+                {
+                    co.Subtotal,
+                    co.CreatedAt,
+                    co.Order.PaymentStatus
+                })
+                .ToListAsync(cancellationToken);
+
+            decimal totalPaid = summaryRows
+                .Where(r => string.Equals(r.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase))
+                .Sum(r => ParseAmount(r.Subtotal));
+
+            decimal todayPaid = summaryRows
+                .Where(r => string.Equals(r.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase)
+                         && r.CreatedAt >= todayStartUtc)
+                .Sum(r => ParseAmount(r.Subtotal));
+
+            decimal pendingAmount = summaryRows
+                .Where(r => string.Equals(r.PaymentStatus, "Pending", StringComparison.OrdinalIgnoreCase))
+
+                .Sum(r => ParseAmount(r.Subtotal));
+
+            // 2. Filtered Query
+            var query = _context.CanteenOrders
+                .AsNoTracking()
+                .Where(co => co.CanteenId == canteen.CanteenId);
+
+            if (!string.IsNullOrWhiteSpace(paymentStatus) &&
+                !paymentStatus.Equals("All", StringComparison.OrdinalIgnoreCase))
+            {
+                var status = paymentStatus.Trim();
+                query = query.Where(co => co.Order.PaymentStatus == status);
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var term = search.Trim();
+                var numericIdText = term.TrimStart('#');
+                bool isNumeric = int.TryParse(numericIdText, out int parsedOrderId);
+
+                query = query.Where(co =>
+                    (isNumeric && (co.OrderId == parsedOrderId || co.CanteenOrderId == parsedOrderId)) ||
+                    co.OrderItems.Any(oi => oi.ItemName.Contains(term)) ||
+                    co.Order.Payments.Any(p =>
+                        (p.RazorpayPaymentId != null && p.RazorpayPaymentId.Contains(term)) ||
+                        (p.RazorPayOrderId != null && p.RazorPayOrderId.Contains(term))));
+            }
+
+            // 3. Pagination Metadata
+            int totalRecords = await query.CountAsync(cancellationToken);
+            int totalPages = Math.Max(1, (int)Math.Ceiling(totalRecords / (double)pageSize));
+            if (page > totalPages) page = totalPages;
+
+            // 4. Current Page Records
+            var pagedRows = await query
+                .OrderByDescending(co => co.CreatedAt)
+                .Skip((page - 1) * pageSize)
+                .Take(pageSize)
+                .Select(co => new
+                {
+                    co.CanteenOrderId,
+                    co.OrderId,
+                    co.Subtotal,
+                    co.CreatedAt,
+                    OrderPaymentStatus = co.Order.PaymentStatus,
+                    co.OrderStatus,
+                    TrackingStage = co.OrderTracking != null ? co.OrderTracking.CurrentStage : null,
+                    Items = co.OrderItems.Select(oi => new
+                    {
+                        oi.ItemName,
+                        oi.Quantity
+                    }).ToList(),
+                    Payments = co.Order.Payments.Select(p => new
+                    {
+                        p.PaymentId,
+                        p.Provider,
+                        p.RazorPayOrderId,
+                        p.RazorpayPaymentId,
+                        p.PaymentMethod,
+                        p.CreatedAt
+                    }).ToList()
+                })
+                .ToListAsync(cancellationToken);
+
+            var transactions = pagedRows.Select(r =>
+            {
+                var latestPay = r.Payments
+                    .OrderByDescending(p => p.PaymentId)
+                    .FirstOrDefault();
+
+                var txnRef = !string.IsNullOrWhiteSpace(latestPay?.RazorpayPaymentId)
+                    ? latestPay.RazorpayPaymentId
+                    : !string.IsNullOrWhiteSpace(latestPay?.RazorPayOrderId)
+                        ? latestPay.RazorPayOrderId
+                        : $"TXN-{r.OrderId}-{r.CanteenOrderId}";
+
+                return new CanteenTransactionItemDto
+                {
+                    CanteenOrderId = r.CanteenOrderId,
+                    OrderId = r.OrderId,
+                    TransactionRef = txnRef,
+                    RazorpayPaymentId = latestPay?.RazorpayPaymentId,
+                    RazorPayOrderId = latestPay?.RazorPayOrderId,
+                    Provider = latestPay?.Provider ?? "Razorpay",
+                    PaymentMethod = latestPay?.PaymentMethod,
+                    ItemsSummary = string.Join(", ", r.Items.Select(i => $"{i.ItemName} x{i.Quantity}")),
+                    TotalItems = r.Items.Sum(i => i.Quantity),
+                    Amount = ParseAmount(r.Subtotal),
+                    PaymentStatus = r.OrderPaymentStatus,
+                    OrderStage = !string.IsNullOrWhiteSpace(r.TrackingStage) ? r.TrackingStage : r.OrderStatus,
+                    CreatedAt = latestPay?.CreatedAt ?? r.CreatedAt
+                };
+            }).ToList();
+
+            return new CanteenTransactionsResponseDto
+            {
+                CanteenId = canteen.CanteenId,
+                CanteenName = canteen.CanteenName,
+                TotalPaidAmount = totalPaid,
+                TodayPaidAmount = todayPaid,
+                PendingAmount = pendingAmount,
+                TotalTransactionsCount = summaryRows.Count,
+                CurrentPage = page,
+                PageSize = pageSize,
+                TotalRecords = totalRecords,
+                TotalPages = totalPages,
+                Transactions = transactions
+            };
+        }
+
     }
 }

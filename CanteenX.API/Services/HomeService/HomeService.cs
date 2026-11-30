@@ -131,6 +131,25 @@ namespace CanteenX.API.Services.HomeService
             }
         }
 
+        public async Task<IEnumerable<MenuItemResponseDto>> GetMenusByCanteenIdAsync(int canteenId, CancellationToken cancellationToken = default)
+        {
+            return await _context.MenuItems
+                .AsNoTracking()
+                .Where(m => m.CanteenId == canteenId)
+                .OrderBy(m => m.ItemName)
+                .Select(m => new MenuItemResponseDto
+                {
+                    MenuItemId = m.MenuItemId,
+                    ItemName = m.ItemName,
+                    Price = m.Price.ToString(),
+                    ImageUrl = m.ImageUrl,
+                    IsAvailable = m.IsAvailable,
+                    CanteenId = m.CanteenId,
+                    CanteenName = m.Canteen.CanteenName
+                })
+                .ToListAsync(cancellationToken);
+        }
+
 
 
     }

@@ -21,6 +21,7 @@
         public DateTime? PickedUpAt { get; set; }
 
         public DateTime UpdatedAt { get; set; }
+        public string? PickupToken { get; set; }
 
         // Navigation Properties
         public virtual Order Order { get; set; } = null!;

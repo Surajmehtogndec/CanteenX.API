@@ -437,6 +437,13 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
             entity.Property(e => e.UpdatedAt)
               .HasColumnType("datetime");
 
+            entity.HasIndex(e => e.PickupToken,
+              "UQ_OrderTracking_PickupToken")
+              .IsUnique();
+
+            entity.Property(e => e.PickupToken)
+              .HasMaxLength(64);
+
 
             entity.HasOne(d => d.Order)
              .WithMany(p => p.OrderTrackings)

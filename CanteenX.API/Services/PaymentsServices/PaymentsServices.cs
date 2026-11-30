@@ -288,6 +288,7 @@ namespace CanteenX.API.Services.PaymentsServices
                         {
                             OrderId = payment.Order.OrderId,
                             CanteenOrderId = canteenOrder.CanteenOrderId,
+                            PickupToken = $"CX-{canteenOrder.CanteenOrderId}-{Guid.NewGuid():N}"[..24].ToUpperInvariant(),
                             CurrentStage = "Order Placed",
                             PlacedAt = nowUtc,
                             EstimatedReadyAt = nowUtc.AddMinutes(15),

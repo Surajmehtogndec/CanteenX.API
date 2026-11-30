@@ -9,6 +9,7 @@
         public DateTime EstimatedReadyAt { get; set; }
         public DateTime PlacedAt { get; set; }
         public DateTime? PreparingAt { get; set; }
+        public string? PickupToken { get; set; }
         public DateTime? ReadyAt { get; set; }
         public DateTime? PickedUpAt { get; set; }
     }

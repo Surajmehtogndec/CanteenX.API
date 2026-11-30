@@ -346,6 +346,7 @@ namespace CanteenX.API.Services
                     TrackingId = t.TrackingId,
                     OrderId = t.OrderId,
                     CanteenOrderId = t.CanteenOrderId,
+                    PickupToken = t.PickupToken,
                     CurrentStage = t.CurrentStage,
                     EstimatedReadyAt = t.EstimatedReadyAt,
                     PlacedAt = t.PlacedAt,
@@ -354,6 +355,48 @@ namespace CanteenX.API.Services
                     PickedUpAt = t.PickedUpAt
                 })
                 .ToListAsync(cancellationToken);
+        }
+
+        public async Task<(bool Success,string Message,VerifyPickupResponseDto? Data)> VerifyPickupQrAsync(string pickupToken, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(pickupToken))
+                return (false, "Invalid QR code.", null);
+
+            var cleanToken = pickupToken.Trim().ToUpperInvariant();
+
+            var tracking = await _context.OrderTrackings
+            .Include(t => t.Order)
+            .Include(t => t.CanteenOrder)
+            .FirstOrDefaultAsync(
+            t => t.PickupToken == cleanToken && t.Order.IsActive,
+            cancellationToken);
+
+
+            if (tracking == null)
+                return (false, "QR code not found or invalid.", null);
+
+            if (!string.Equals(tracking.Order.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase))
+                return (false, "Order payment is not completed yet.", null);
+
+            if (string.Equals(tracking.CurrentStage, "Picked Up", StringComparison.OrdinalIgnoreCase))
+                return (false, $"Order #{tracking.OrderId} has already been picked up.", null);
+
+            var nowUtc = DateTime.UtcNow;
+            tracking.CurrentStage = "Picked Up";
+            tracking.PreparingAt ??= nowUtc;
+            tracking.ReadyAt ??= nowUtc;
+            tracking.PickedUpAt = nowUtc;
+            tracking.UpdatedAt = nowUtc;
+
+            await _context.SaveChangesAsync(cancellationToken);
+            return (true, $"Order #{tracking.OrderId} marked as Picked Up!", new VerifyPickupResponseDto
+            {
+                OrderId = tracking.OrderId,
+                CanteenOrderId = tracking.CanteenOrderId,
+                CurrentStage = tracking.CurrentStage,
+                PickedUpAt = nowUtc
+            });
+
         }
     }
 }

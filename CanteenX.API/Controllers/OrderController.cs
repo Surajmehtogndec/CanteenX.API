@@ -8,7 +8,7 @@ namespace CanteenX.API.Controllers
 {
     [Route("api/orders")]
     [ApiController]
-    [Authorize(Roles = "Student")]
+    [Authorize(Roles = "Student,CanteenStaff")]
     public class OrderController : Controller
     {
         private readonly IOrderService _orderService;
@@ -222,6 +222,22 @@ namespace CanteenX.API.Controllers
 
             return Ok(new { success = true, data = trackingData });
         }
+
+
+        [HttpPost("verify-pickup")]
+       
+        public async Task<IActionResult> VerifyPickup([FromBody] VerifyPickupRequestDto request, CancellationToken cancellationToken)
+        {
+            var (success, message, data) = await _orderService.VerifyPickupQrAsync(request.PickupToken, cancellationToken);
+
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message, data });
+        }
+
+
+
 
 
 
