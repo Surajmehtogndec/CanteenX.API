@@ -9,7 +9,7 @@ namespace CanteenX.API.Controllers
     [ApiController]
     public class CanteenOwnersController : Controller
     {
-       private readonly ICanteenOwnerService _canteenOwnerService;
+        private readonly ICanteenOwnerService _canteenOwnerService;
         public CanteenOwnersController(ICanteenOwnerService canteenOwnerService)
         {
             _canteenOwnerService = canteenOwnerService;
@@ -84,7 +84,7 @@ namespace CanteenX.API.Controllers
                 }
                 return Ok(canteenProfile);
             }
-            catch(Exception ex)
+            catch (Exception ex)
             {
                 return StatusCode(500, new { success = false, message = "Internal server error: " + ex.Message });
             }
@@ -103,13 +103,9 @@ namespace CanteenX.API.Controllers
 
             return Ok(new { success = true, data = dashboard });
         }
+
         [HttpGet("transactions")]
-        public async Task<IActionResult> GetTransactions(
-         [FromQuery] string? paymentStatus = null,
-         [FromQuery] string? search = null,
-         [FromQuery] int page = 1,
-         [FromQuery] int pageSize = 10,
-         CancellationToken cancellationToken = default)
+        public async Task<IActionResult> GetTransactions([FromQuery] string? paymentStatus = null, [FromQuery] string? search = null, [FromQuery] int page = 1, [FromQuery] int pageSize = 10, CancellationToken cancellationToken = default)
         {
             var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             if (string.IsNullOrWhiteSpace(userId))
@@ -128,5 +124,190 @@ namespace CanteenX.API.Controllers
 
             return Ok(new { success = true, data = result });
         }
+
+
+        [HttpGet("order-history")]
+        public async Task<IActionResult> GetOrderHistory([FromQuery] string? stage = null, [FromQuery] string? search = null, [FromQuery] int page = 1, [FromQuery] int pageSize = 10, CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var result = await _canteenOwnerService.GetOrderHistoryAsync(
+                userId,
+                stage,
+                search,
+                page,
+                pageSize,
+                cancellationToken);
+
+            if (result == null)
+                return NotFound(new { success = false, message = "Canteen not found." });
+
+            return Ok(new { success = true, data = result });
+        }
+
+
+        [HttpGet("menu-items")]
+        public async Task<IActionResult> GetAllMenuItems([FromQuery] string? availability = null, [FromQuery] string? search = null, [FromQuery] int page = 1, [FromQuery] int pageSize = 10, CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var result = await _canteenOwnerService.GetAllMenuItemsAsync(
+                userId,
+                availability,
+                search,
+                page,
+                pageSize,
+                cancellationToken);
+
+            if (result == null)
+                return NotFound(new { success = false, message = "Canteen not found." });
+
+            return Ok(new { success = true, data = result });
+        }
+
+
+        [HttpPut("menu-items/{menuItemId:int}")]
+        public async Task<IActionResult> UpdateMenuItem(int menuItemId, [FromForm] UpdateMenuItemDto dto, CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var (success, message) = await _canteenOwnerService.UpdateMenuItemAsync(
+                userId,
+                menuItemId,
+                dto,
+                cancellationToken);
+
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+        [HttpDelete("menu-items/{menuItemId:int}")]
+        public async Task<IActionResult> DeleteMenuItem(int menuItemId, CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var (success, message) = await _canteenOwnerService.DeleteMenuItemAsync(
+                userId,
+                menuItemId,
+                cancellationToken);
+
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+
+        [HttpGet("monthly-report")]
+        public async Task<IActionResult> GetMonthlyReport([FromQuery] int? year = null, [FromQuery] int? month = null, CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var report = await _canteenOwnerService.GetMonthlyReportAsync(
+                userId,
+                year,
+                month,
+                cancellationToken);
+
+            if (report == null)
+                return NotFound(new { success = false, message = "Canteen not found." });
+
+            return Ok(new { success = true, data = report });
+        }
+
+        [HttpGet("my-profile")]
+        public async Task<IActionResult> GetMyProfile(CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var profile = await _canteenOwnerService.GetFullProfileAsync(userId, cancellationToken);
+            if (profile == null)
+                return NotFound(new { success = false, message = "Profile not found." });
+
+            return Ok(new { success = true, data = profile });
+        }
+
+        [HttpPut("my-profile")]
+        public async Task<IActionResult> UpdateProfile([FromForm] UpdateCanteenOwnerProfileDto dto,CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            if (!ModelState.IsValid)
+                return BadRequest(new { success = false, message = "Please fill all required fields properly." });
+
+            var (success, message, newImageUrl) = await _canteenOwnerService.UpdateProfileAsync(
+                userId,
+                dto,
+                cancellationToken);
+
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new
+            {
+                success = true,
+                message,
+                data = new { imageUrl = newImageUrl }
+            });
+        }
+
+        [HttpPatch("toggle-status")]
+        public async Task<IActionResult> ToggleCanteenStatus([FromQuery] bool isActive,CancellationToken cancellationToken = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            var (success, message, currentStatus) = await _canteenOwnerService.ToggleCanteenStatusAsync(
+                userId,
+                isActive,
+                cancellationToken);
+
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message, isActive = currentStatus });
+        }
+
+
+
+        [HttpPost("change-password")]
+        public async Task<IActionResult> ChangePassword([FromBody] ChangeOwnerPasswordDto dto)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Unauthorized(new { success = false, message = "User not authenticated." });
+
+            if (!ModelState.IsValid)
+            {
+                var errors = string.Join(" ", ModelState.Values
+                    .SelectMany(v => v.Errors)
+                    .Select(e => e.ErrorMessage));
+                return BadRequest(new { success = false, message = errors });
+            }
+
+            var (success, message) = await _canteenOwnerService.ChangePasswordAsync(userId, dto);
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
     }
 }

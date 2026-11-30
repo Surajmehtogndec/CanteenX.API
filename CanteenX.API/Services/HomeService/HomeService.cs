@@ -23,7 +23,7 @@ namespace CanteenX.API.Services.HomeService
                             {
                                 CanteenId = c.CanteenId,
                                 CanteenName = c.CanteenName ?? "Unknown Canteen",
-                                Description = c.Description ?? "No description",
+                                
                                 ImageUrl = c.ImageUrl ?? "/images/default-canteen.jpg",
 
                                 CrowdStatus = _context.CanteenLiveMetrics
@@ -107,6 +107,7 @@ namespace CanteenX.API.Services.HomeService
             {
                 var items = await _context.MenuItems
                     .AsNoTracking()
+                    .Where(m => m.IsAvailable == true)
                     .Include(m => m.Canteen)
                     .OrderByDescending(m => m.MenuItemId)
                     .Select(m => new MenuItemResponseDto
@@ -135,7 +136,7 @@ namespace CanteenX.API.Services.HomeService
         {
             return await _context.MenuItems
                 .AsNoTracking()
-                .Where(m => m.CanteenId == canteenId)
+                .Where(m => m.CanteenId == canteenId && m.IsAvailable == true)
                 .OrderBy(m => m.ItemName)
                 .Select(m => new MenuItemResponseDto
                 {
