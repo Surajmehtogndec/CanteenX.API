@@ -1,6 +1,7 @@
 ﻿using CanteenX.API.Data;
 using CanteenX.API.DTOs;
 using CanteenX.API.Model;
+using CanteenX.API.Services.Audit;
 using Google.Apis.Auth;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -17,41 +18,42 @@ namespace CanteenX.API.Services.Auth
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly IEmailService _emailService;
         private readonly IConfiguration _configuration;
-
         private readonly CanteenxdbContext _context;
+        private readonly IAuditLogService _auditLog;
 
         // Constants for magic strings
         private const string RoleStudent = "Student";
+        private const string RoleAdmin = "Admin";
+        private const string RoleCanteenOwner = "CanteenOwner";
         private const string RoleCanteenStaff = "CanteenStaff";
         private const string ProviderGoogle = "Google";
 
-        public AuthService(CanteenxdbContext context,
+        public AuthService(
+            CanteenxdbContext context,
             UserManager<ApplicationUser> userManager,
             IEmailService emailService,
-            IConfiguration configuration)
+            IConfiguration configuration,
+            IAuditLogService auditLog)
         {
             _context = context;
             _userManager = userManager;
             _emailService = emailService;
             _configuration = configuration;
+            _auditLog = auditLog;
         }
 
         public Task<AuthResponseDto> RegisterAdminAsync(RegisterDto dto) =>
             RegisterUserInternalAsync(dto, RoleCanteenStaff);
 
-
-
         public Task<AuthResponseDto> RegisterAsync(RegisterDto dto) =>
             RegisterUserInternalAsync(dto, RoleStudent);
-
-
 
         public async Task<AuthResponseDto> LoginAsync(LoginDto dto)
         {
             var loginValue = dto.EmailOrPhone.Trim();
             var user = loginValue.Contains('@')
                 ? await _userManager.FindByEmailAsync(loginValue.ToLower())
-                : _userManager.Users.FirstOrDefault(u => u.PhoneNumber == loginValue);
+                : await _userManager.Users.FirstOrDefaultAsync(u => u.PhoneNumber == loginValue);
 
             if (user == null || !await _userManager.CheckPasswordAsync(user, dto.Password))
                 return FailedAuthResponse("Invalid email/phone or password.");
@@ -60,17 +62,27 @@ namespace CanteenX.API.Services.Auth
                 return FailedAuthResponse("Your account has been deactivated.");
 
             var roles = await _userManager.GetRolesAsync(user);
+
+            // Maintenance Mode Check (Admin, CanteenOwner, CanteenStaff allowed rahenge)
+            var (isBlocked, maintenanceMsg) = await CheckMaintenanceBlockAsync(roles);
+            if (isBlocked)
+                return FailedAuthResponse(maintenanceMsg);
+
             var role = roles.FirstOrDefault() ?? RoleStudent;
-
             var token = await GenerateJwtTokenAsync(user, dto.RememberMe);
+            var refreshToken = await CreateAndSaveRefreshTokenAsync(user.Id);
 
-            // Generate and save Refresh Token
-            var refeshtoken = await CreateAndSaveRefreshTokenAsync(user.Id);
+            await _auditLog.LogAsync(
+                user.Id,
+                user.FullName ?? user.Email ?? "User",
+                role,
+                "UserLogin",
+                "Account",
+                user.Id,
+                $"{role} logged in using credentials ({user.Email ?? user.PhoneNumber}).");
 
-            return SuccessAuthResponse("Login successful.", token, refeshtoken, user, role);
+            return SuccessAuthResponse("Login successful.", token, refreshToken, user, role);
         }
-
-
 
         public async Task<AuthResponseDto?> GoogleLoginAsync(string idToken)
         {
@@ -78,33 +90,59 @@ namespace CanteenX.API.Services.Auth
             if (payload?.Email == null) return null;
 
             var user = await _userManager.FindByEmailAsync(payload.Email);
+            bool isNewUser = false;
 
-            // Auto-register if user doesn't exist during Google Login
+            // Agar naya user hai aur Maintenance Mode ON hai, toh auto-register block karein
             if (user == null)
             {
+                var (isBlockedNew, maintenanceMsgNew) = await CheckMaintenanceBlockAsync(new[] { RoleStudent });
+                if (isBlockedNew)
+                    return FailedAuthResponse(maintenanceMsgNew);
+
                 user = CreateNewApplicationUser(payload.Email, payload.Name);
                 if (!(await _userManager.CreateAsync(user)).Succeeded) return null;
                 await _userManager.AddToRoleAsync(user, RoleStudent);
+                isNewUser = true;
             }
 
             if (!user.IsActive) return null;
+
+            var roles = await _userManager.GetRolesAsync(user);
+
+            // Existing student ke liye Maintenance Mode Check
+            var (isBlocked, maintenanceMsg) = await CheckMaintenanceBlockAsync(roles);
+            if (isBlocked)
+                return FailedAuthResponse(maintenanceMsg);
 
             // Link Google account if not linked
             var existingLogin = await _userManager.FindByLoginAsync(ProviderGoogle, payload.Subject);
             if (existingLogin == null)
                 await _userManager.AddLoginAsync(user, new UserLoginInfo(ProviderGoogle, payload.Subject, ProviderGoogle));
 
-            var roles = await _userManager.GetRolesAsync(user);
+            var role = roles.FirstOrDefault() ?? RoleStudent;
             var token = await GenerateJwtTokenAsync(user);
-
-            // Generate and save Refresh Token
             var refreshToken = await CreateAndSaveRefreshTokenAsync(user.Id);
 
-            return SuccessAuthResponse("Google login successful.", token, refreshToken, user, roles.FirstOrDefault() ?? RoleStudent);
+            await _auditLog.LogAsync(
+                user.Id,
+                user.FullName ?? user.Email ?? "User",
+                role,
+                isNewUser ? "UserRegister" : "UserLogin",
+                "Account",
+                user.Id,
+                isNewUser
+                    ? $"New {role} auto-registered and logged in via Google ({user.Email})."
+                    : $"{role} logged in via Google ({user.Email}).");
+
+            return SuccessAuthResponse("Google login successful.", token, refreshToken, user, role);
         }
 
         public async Task<AuthResponseDto?> GoogleRegisterAsync(string idToken)
         {
+            var (isBlocked, maintenanceMsg) = await CheckMaintenanceBlockAsync(new[] { RoleStudent });
+            if (isBlocked)
+                return FailedAuthResponse(maintenanceMsg);
+
             var payload = await ValidateGoogleTokenAsync(idToken);
             if (payload?.Email == null) return FailedAuthResponse("Invalid Google token or email not found.");
 
@@ -127,23 +165,27 @@ namespace CanteenX.API.Services.Auth
             }
 
             var token = await GenerateJwtTokenAsync(user);
-
-            // Generate and save Refresh Token
             var refreshToken = await CreateAndSaveRefreshTokenAsync(user.Id);
+
+            await _auditLog.LogAsync(
+                user.Id,
+                user.FullName ?? user.Email ?? "User",
+                RoleStudent,
+                "UserRegister",
+                "Account",
+                user.Id,
+                $"New Student registered via Google ({user.Email}).");
+
             return SuccessAuthResponse("Google registration successful.", token, refreshToken, user, RoleStudent);
         }
 
         public async Task<bool> ForgotPasswordAsync(string email)
         {
-            //  User find karna
             var user = await _userManager.FindByEmailAsync(email);
             if (user == null) return false;
 
-            //  Secure Token generate karna
             var token = await _userManager.GeneratePasswordResetTokenAsync(user);
 
-
-            //  Frontend URL fetch karna (Configuration se)
             var frontendUrl = _configuration["AppSettings:FrontendUrl"]
                 ?? throw new InvalidOperationException("Frontend URL is missing.");
 
@@ -154,12 +196,10 @@ namespace CanteenX.API.Services.Auth
                 {
                     await _emailService.SendPasswordResetEmailAsync(user.Email!, resetLink);
                 }
-                catch (Exception )
+                catch (Exception)
                 {
-                   
                 }
             });
-            
 
             return true;
         }
@@ -170,6 +210,22 @@ namespace CanteenX.API.Services.Auth
             if (user == null) return false;
 
             var result = await _userManager.ResetPasswordAsync(user, Uri.UnescapeDataString(dto.Token), dto.NewPassword);
+
+            if (result.Succeeded)
+            {
+                var roles = await _userManager.GetRolesAsync(user);
+                var role = roles.FirstOrDefault() ?? RoleStudent;
+
+                await _auditLog.LogAsync(
+                    user.Id,
+                    user.FullName ?? user.Email ?? "User",
+                    role,
+                    "PasswordReset",
+                    "Account",
+                    user.Id,
+                    $"{role} reset their password via reset link ({user.Email}).");
+            }
+
             return result.Succeeded;
         }
 
@@ -182,19 +238,12 @@ namespace CanteenX.API.Services.Auth
                 user, _userManager.Options.Tokens.PasswordResetTokenProvider, "ResetPassword", token);
         }
 
-
-
-
-
-
         public async Task<AuthResponseDto> RefreshTokenAsync(RefreshTokenRequestDto dto)
         {
-            // 1. Database se refresh token find karein (User data ke sath)
             var storedToken = await _context.RefreshTokens
                 .Include(r => r.User)
                 .FirstOrDefaultAsync(r => r.TokenHash == dto.RefreshToken);
 
-            // 2. Token ki validation check karein
             if (storedToken == null)
                 return FailedAuthResponse("Invalid refresh token.");
 
@@ -208,39 +257,53 @@ namespace CanteenX.API.Services.Auth
             if (user == null || !user.IsActive)
                 return FailedAuthResponse("User account is inactive or not found.");
 
-            // 3. Purane token ko 'Revoke' (Cancel) karein (Isey Token Rotation kehte hain)
+            var roles = await _userManager.GetRolesAsync(user);
+
+            // Maintenance Mode mein student ka token refresh bhi block karein
+            var (isBlocked, maintenanceMsg) = await CheckMaintenanceBlockAsync(roles);
+            if (isBlocked)
+                return FailedAuthResponse(maintenanceMsg);
+
             storedToken.RevokedAt = DateTime.UtcNow;
 
-            // 4. Naya JWT aur Naya Refresh Token banayein
-            var roles = await _userManager.GetRolesAsync(user);
             var role = roles.FirstOrDefault() ?? RoleStudent;
-
             var newJwtToken = await GenerateJwtTokenAsync(user);
-            var newRefreshToken = await CreateAndSaveRefreshTokenAsync(user.Id); // Aapka helper method
+            var newRefreshToken = await CreateAndSaveRefreshTokenAsync(user.Id);
 
-            // 5. Purane token mein likh dein ki uski jagah kaunsa naya token aaya hai
             storedToken.ReplacedByTokenHash = newRefreshToken;
             _context.RefreshTokens.Update(storedToken);
             await _context.SaveChangesAsync();
 
-            // 6. Naya response bhej dein
             return SuccessAuthResponse("Token refreshed successfully.", newJwtToken, newRefreshToken, user, role);
         }
 
-
-
-
         public async Task<bool> RevokeRefreshTokenAsync(string token)
         {
-            // Database se wo specific token dhoondein
-            var storedToken = await _context.RefreshTokens.FirstOrDefaultAsync(r => r.TokenHash == token);
+            var storedToken = await _context.RefreshTokens
+                .Include(r => r.User)
+                .FirstOrDefaultAsync(r => r.TokenHash == token);
 
             if (storedToken == null) return false;
 
-            // Aap chahein toh RevokedAt update kar sakte hain, ya seedha Delete kar sakte hain.
-            // Clean database ke liye hum isey delete kar dete hain:
+            var user = storedToken.User;
+
             _context.RefreshTokens.Remove(storedToken);
             await _context.SaveChangesAsync();
+
+            if (user != null)
+            {
+                var roles = await _userManager.GetRolesAsync(user);
+                var role = roles.FirstOrDefault() ?? RoleStudent;
+
+                await _auditLog.LogAsync(
+                    user.Id,
+                    user.FullName ?? user.Email ?? "User",
+                    role,
+                    "UserLogout",
+                    "Account",
+                    user.Id,
+                    $"{role} logged out ({user.Email}).");
+            }
 
             return true;
         }
@@ -249,8 +312,39 @@ namespace CanteenX.API.Services.Auth
         // PRIVATE HELPER METHODS
         // =====================================================
 
+        private async Task<(bool IsBlocked, string Message)> CheckMaintenanceBlockAsync(IEnumerable<string> roles)
+        {
+            bool isPrivileged = roles.Any(r =>
+                r.Equals(RoleAdmin, StringComparison.OrdinalIgnoreCase) ||
+                r.Equals(RoleCanteenOwner, StringComparison.OrdinalIgnoreCase) ||
+                r.Equals(RoleCanteenStaff, StringComparison.OrdinalIgnoreCase));
+
+            if (isPrivileged)
+                return (false, string.Empty);
+
+            var settings = await _context.SystemSettings
+                .AsNoTracking()
+                .OrderBy(s => s.SettingId)
+                .FirstOrDefaultAsync();
+
+            if (settings != null && settings.IsMaintenanceMode)
+            {
+                var msg = string.IsNullOrWhiteSpace(settings.MaintenanceMessage)
+                    ? "CanteenX is currently under scheduled maintenance. Please try again later."
+                    : settings.MaintenanceMessage;
+
+                return (true, msg);
+            }
+
+            return (false, string.Empty);
+        }
+
         private async Task<AuthResponseDto> RegisterUserInternalAsync(RegisterDto dto, string role)
         {
+            var (isBlocked, maintenanceMsg) = await CheckMaintenanceBlockAsync(new[] { role });
+            if (isBlocked)
+                return FailedAuthResponse(maintenanceMsg);
+
             var email = dto.Email.Trim().ToLower();
             var phone = dto.PhoneNumber?.Trim();
 
@@ -263,9 +357,7 @@ namespace CanteenX.API.Services.Auth
                 if (phoneExists)
                     return FailedAuthResponse("An account with this phone number already exists.");
             }
-                
 
-            
             var user = new ApplicationUser
             {
                 FullName = dto.FullName.Trim(),
@@ -288,8 +380,16 @@ namespace CanteenX.API.Services.Auth
             }
 
             var token = await GenerateJwtTokenAsync(user);
-            // Generate and save Refresh Token
             var refreshToken = await CreateAndSaveRefreshTokenAsync(user.Id);
+
+            await _auditLog.LogAsync(
+                user.Id,
+                user.FullName ?? user.Email ?? "User",
+                role,
+                "UserRegister",
+                "Account",
+                user.Id,
+                $"New {role} account registered ({user.Email}).");
 
             return SuccessAuthResponse("Registration successful.", token, refreshToken, user, role);
         }
@@ -309,7 +409,7 @@ namespace CanteenX.API.Services.Auth
 
             var jwtKey = _configuration["Jwt:Key"] ?? throw new InvalidOperationException("JWT Key is missing.");
             var credentials = new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)), SecurityAlgorithms.HmacSha256);
-            var expiryMinutes = rememberMe ? 43200 : _configuration.GetValue<int>("Jwt:ExpiryMinutes"); // 43200 mins = 30 days
+            var expiryMinutes = rememberMe ? 43200 : _configuration.GetValue<int>("Jwt:ExpiryMinutes");
 
             var token = new JwtSecurityToken(
                 issuer: _configuration["Jwt:Issuer"],
@@ -330,10 +430,9 @@ namespace CanteenX.API.Services.Auth
             {
                 return await GoogleJsonWebSignature.ValidateAsync(idToken, new GoogleJsonWebSignature.ValidationSettings { Audience = new[] { clientId } });
             }
-            catch(Exception ex)
+            catch (Exception ex)
             {
                 Console.WriteLine($"GOOGLE TOKEN ERROR: {ex.Message}");
-                       
                 return null;
             }
         }
@@ -370,7 +469,6 @@ namespace CanteenX.API.Services.Auth
             }
         };
 
-        // NAYA METHOD: Secure Refresh Token generate aur save karne ke liye
         private async Task<string> CreateAndSaveRefreshTokenAsync(string userId)
         {
             var randomNumber = new byte[32];
@@ -384,7 +482,7 @@ namespace CanteenX.API.Services.Auth
             {
                 UserId = userId,
                 TokenHash = refreshTokenString,
-                ExpiresAt = DateTime.UtcNow.AddDays(7), // 7 days validity
+                ExpiresAt = DateTime.UtcNow.AddDays(7),
                 CreatedAt = DateTime.UtcNow
             };
 
@@ -393,6 +491,5 @@ namespace CanteenX.API.Services.Auth
 
             return refreshTokenString;
         }
-
     }
 }

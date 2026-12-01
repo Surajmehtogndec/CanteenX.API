@@ -1,23 +1,24 @@
+using CanteenX.API.Configurations;
 using CanteenX.API.Data;
 using CanteenX.API.Helpers;
 using CanteenX.API.Model;
 using CanteenX.API.Services;
-using CanteenX.API.Services.Order;
+using CanteenX.API.Services.AdminServices;
+using CanteenX.API.Services.Audit;
+using CanteenX.API.Services.Auth;
 using CanteenX.API.Services.CanteenOwnerService;
 using CanteenX.API.Services.CanteenOwnerService.Interface;
 using CanteenX.API.Services.HomeService;
-using CanteenX.API.Services.AdminServices;
-using CanteenX.API.Services.Auth;
 using CanteenX.API.Services.Interfaces;
+using CanteenX.API.Services.NotificationService;
+using CanteenX.API.Services.Order;
+using CanteenX.API.Services.PaymentsServices;
+using CanteenX.API.Services.PaymentsServices.Interfaces;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
-using CanteenX.API.Configurations;
 using Microsoft.IdentityModel.Tokens;
 using System.Text;
-using CanteenX.API.Services.PaymentsServices;
-using CanteenX.API.Services.PaymentsServices.Interfaces;
-using CanteenX.API.Services.NotificationService;
 
 
 var builder = WebApplication.CreateBuilder(args);
@@ -172,13 +173,17 @@ builder.Services.AddScoped<IPaymentsServices, PaymentsServices>();
 builder.Services.AddScoped<IOrderService, OrderService>();
 builder.Services.AddHostedService<OrderStatusAutoUpdaterService>();
 builder.Services.AddScoped<INotificationService, NotificatioService>();
+builder.Services.AddScoped<IAuditLogService, AuditLogService>();
+builder.Services.AddSingleton<AuditLogQueue>();
+
+builder.Services.AddHostedService<AuditLogBackgroundWorker>();
 // =====================================================
 // CONTROLLERS + SWAGGER
 // =====================================================
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
-
+builder.Services.AddHttpContextAccessor();
 //http factory
 builder.Services.AddHttpClient();
 var app = builder.Build();

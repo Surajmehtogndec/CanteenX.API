@@ -29,7 +29,9 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
     public virtual DbSet<OrderTracking> OrderTrackings { get; set; }
     public virtual DbSet<CanteenNotification> CanteenNotifications { get; set; }
     public virtual DbSet<RefreshToken> RefreshTokens { get; set; }
-   
+    public virtual DbSet<SystemSetting> SystemSettings { get; set; }
+    public virtual DbSet<AdminAuditLog> AdminAuditLogs { get; set; }
+
 
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
         => optionsBuilder.UseMySql("name=ConnectionStrings:DefaultConnection", Microsoft.EntityFrameworkCore.ServerVersion.Parse("10.4.32-mariadb"));
@@ -516,6 +518,29 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
                 .HasForeignKey(d => d.ParentNotificationId)
                 .OnDelete(DeleteBehavior.Cascade)
                 .HasConstraintName("FK_CanteenNotifications_Parent");
+        });
+
+
+        modelBuilder.Entity<SystemSetting>(entity =>
+        {
+            entity.HasKey(e => e.SettingId).HasName("PRIMARY");
+            entity.ToTable("systemsettings");
+            entity.Property(e => e.IsMaintenanceMode).HasColumnType("tinyint(1)").HasDefaultValue(false);
+            entity.Property(e => e.IsAnnouncementActive).HasColumnType("tinyint(1)").HasDefaultValue(false);
+            entity.Property(e => e.PlatformCommissionPercent).HasPrecision(5, 2);
+            entity.Property(e => e.UpdatedAt).HasColumnType("datetime").HasDefaultValueSql("CURRENT_TIMESTAMP");
+        });
+
+        modelBuilder.Entity<AdminAuditLog>(entity =>
+        {
+            entity.HasKey(e => e.AuditLogId).HasName("PRIMARY");
+            entity.ToTable("adminauditlogs");
+            entity.HasIndex(e => e.CreatedAt, "IX_AdminAuditLogs_CreatedAt");
+            entity.HasIndex(e => e.ActionType, "IX_AdminAuditLogs_ActionType");
+            entity.Property(e => e.Details).HasColumnType("text").IsRequired();
+            entity.HasIndex(e => e.UserRole, "IX_AdminAuditLogs_UserRole");
+            entity.Property(e => e.UserRole).HasMaxLength(50).HasDefaultValue("Admin");
+            entity.Property(e => e.CreatedAt).HasColumnType("datetime").HasDefaultValueSql("CURRENT_TIMESTAMP");
         });
         OnModelCreatingPartial(modelBuilder);
     }

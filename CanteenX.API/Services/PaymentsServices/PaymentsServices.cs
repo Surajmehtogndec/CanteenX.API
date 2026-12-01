@@ -276,6 +276,14 @@ namespace CanteenX.API.Services.PaymentsServices
                     .Select(t => t.CanteenOrderId)
                     .ToHashSet();
 
+                var prepMinutes = await _context.SystemSettings
+                  .AsNoTracking()
+                  .OrderBy(s => s.SettingId)
+                  .Select(s => s.DefaultPrepTimeMinutes)
+                  .FirstOrDefaultAsync(cancellationToken);
+
+                if (prepMinutes <= 0) prepMinutes = 15;
+
 
                 foreach (var canteenOrder in payment.Order.CanteenOrders)
                 {
@@ -291,7 +299,7 @@ namespace CanteenX.API.Services.PaymentsServices
                             PickupToken = $"CX-{canteenOrder.CanteenOrderId}-{Guid.NewGuid():N}"[..24].ToUpperInvariant(),
                             CurrentStage = "Order Placed",
                             PlacedAt = nowUtc,
-                            EstimatedReadyAt = nowUtc.AddMinutes(15),
+                            EstimatedReadyAt = nowUtc.AddMinutes(prepMinutes),
                             PreparingAt = null,
                             ReadyAt = null,
                             PickedUpAt = null,

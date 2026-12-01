@@ -382,5 +382,137 @@ namespace CanteenX.API.Controllers
             return Ok(new { success = true });
         }
 
+
+        [HttpGet("dashboard")]
+        public async Task<IActionResult> GetDashboard([FromQuery] int days = 7,CancellationToken cancellationToken = default)
+        {
+            var data = await _adminServices.GetDashboardAsync(days, cancellationToken);
+            return Ok(new { success = true, data });
+        }
+
+
+        [HttpPatch("canteens/{canteenId:int}/toggle-status")]
+        public async Task<IActionResult> ToggleCanteenStatus(int canteenId,[FromQuery] bool isActive,CancellationToken cancellationToken = default)
+        {
+            var (success, message, currentStatus) = await _adminServices.ToggleCanteenStatusAsync(
+                canteenId,
+                isActive,
+                cancellationToken);
+
+            if (!success)
+                return NotFound(new { success = false, message });
+
+            return Ok(new { success = true, message, isActive = currentStatus });
+        }
+
+
+        [HttpPost("orders/force-stage")]
+        public async Task<IActionResult> ForceOverrideOrderStage(
+        [FromBody] ForceOrderStageDto dto,
+        CancellationToken cancellationToken = default)
+        {
+            if (!ModelState.IsValid)
+                return BadRequest(new { success = false, message = "Invalid order override request." });
+
+            var (success, message) = await _adminServices.ForceOverrideOrderStageAsync(dto, cancellationToken);
+            if (!success) return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+        [HttpPost("orders/reconcile-payment")]
+        public async Task<IActionResult> ReconcileOrderPayment(
+        [FromBody] ReconcilePaymentDto dto,
+        CancellationToken cancellationToken = default)
+        {
+            if (!ModelState.IsValid)
+                return BadRequest(new { success = false, message = "Invalid payment reconciliation request." });
+
+            var (success, message) = await _adminServices.ReconcileOrderPaymentAsync(dto, cancellationToken);
+            if (!success) return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+
+        [HttpPost("users/force-reset-password")]
+        public async Task<IActionResult> ForceResetUserPassword([FromBody] AdminForceResetPasswordDto dto)
+        {
+            if (!ModelState.IsValid)
+                return BadRequest(new { success = false, message = "Provide valid email/ID and minimum 6-character password." });
+
+            var (success, message) = await _adminServices.ForceResetUserPasswordAsync(dto);
+            if (!success) return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+
+        [HttpPost("orders/cleanup-abandoned")]
+        public async Task<IActionResult> CleanupAbandonedOrders(
+         [FromQuery] int olderThanHours = 2,
+         CancellationToken cancellationToken = default)
+        {
+            var (success, message, affectedCount) = await _adminServices.CleanupAbandonedOrdersAsync(
+                olderThanHours,
+                cancellationToken);
+
+            return Ok(new { success, message, affectedCount });
+        }
+        [HttpGet("settings")]
+        public async Task<IActionResult> GetPlatformSettings(CancellationToken cancellationToken = default)
+        {
+            var data = await _adminServices.GetPlatformSettingsAsync(cancellationToken);
+            return Ok(new { success = true, data });
+        }
+        [HttpGet("settings/public")]
+        public async Task<IActionResult> GetPublicPlatformSettings(CancellationToken cancellationToken = default)
+        {
+            var data = await _adminServices.GetPlatformSettingsAsync(cancellationToken);
+            return Ok(new
+            {
+                success = true,
+                data = new
+                {
+                    data.IsMaintenanceMode,
+                    data.MaintenanceMessage,
+                    data.IsAnnouncementActive,
+                    data.AnnouncementBanner,
+                    data.DefaultPrepTimeMinutes
+                }
+            });
+        }
+
+        [HttpPut("settings")]
+        public async Task<IActionResult> UpdatePlatformSettings(
+         [FromBody] PlatformSettingsDto dto,
+         CancellationToken cancellationToken = default)
+        {
+            if (!ModelState.IsValid)
+                return BadRequest(new { success = false, message = "Please provide valid settings values." });
+
+            var adminId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "admin";
+            var adminName = User.Identity?.Name ?? User.FindFirstValue(ClaimTypes.Email) ?? "Admin";
+
+            var (success, message) = await _adminServices.UpdatePlatformSettingsAsync(dto, adminId, adminName, cancellationToken);
+            return Ok(new { success, message });
+        }
+
+        [HttpGet("audit-logs")]
+        public async Task<IActionResult> GetAuditLogs(
+         [FromQuery] string? role = null,
+         [FromQuery] string? actionType = null,
+         [FromQuery] string? search = null,
+         [FromQuery] string? fromDate = null,
+         [FromQuery] string? toDate = null,
+         [FromQuery] int limit = 200,
+         CancellationToken cancellationToken = default)
+        {
+            var data = await _adminServices.GetAuditLogsAsync(
+                role, actionType, search, fromDate, toDate, limit, cancellationToken);
+
+            return Ok(new { success = true, data });
+        }
+
     }
 }

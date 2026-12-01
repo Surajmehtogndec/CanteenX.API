@@ -1,10 +1,10 @@
 ﻿using CanteenX.API.Data;
 using CanteenX.API.DTOs.CanteenOwner;
 using CanteenX.API.Model;
+using CanteenX.API.Services.Audit;
 using CanteenX.API.Services.CanteenOwnerService.Interface;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
-using Org.BouncyCastle.Asn1.Ocsp;
 
 namespace CanteenX.API.Services.CanteenOwnerService
 {
@@ -13,24 +13,49 @@ namespace CanteenX.API.Services.CanteenOwnerService
         private readonly CanteenxdbContext _context;
         private readonly IWebHostEnvironment _environment;
         private readonly UserManager<ApplicationUser> _userManager;
+        private readonly IAuditLogService _auditLog;
 
-        
+        private const string RoleCanteenOwner = "CanteenOwner";
 
-        public CanteenOwnerService(CanteenxdbContext context, IWebHostEnvironment environment, UserManager<ApplicationUser> userManager)
+        public CanteenOwnerService(
+            CanteenxdbContext context,
+            IWebHostEnvironment environment,
+            UserManager<ApplicationUser> userManager,
+            IAuditLogService auditLog)
         {
             _context = context;
             _environment = environment;
             _userManager = userManager;
+            _auditLog = auditLog;
+        }
+
+        private async Task<string> ResolveOwnerNameAsync(
+            string? ownerUserId,
+            string canteenName,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(ownerUserId))
+                return canteenName;
+
+            var user = await _context.Users
+                .AsNoTracking()
+                .Where(u => u.Id == ownerUserId)
+                .Select(u => new { u.FullName, u.Email })
+                .FirstOrDefaultAsync(cancellationToken);
+
+            var name = !string.IsNullOrWhiteSpace(user?.FullName)
+                ? user.FullName
+                : user?.Email;
+
+            return string.IsNullOrWhiteSpace(name) ? canteenName : name;
         }
 
         public async Task<int> GetCanteenIdByUserIdAsync(string userId)
         {
-            // UserId ke basis par canteen fetch kar rahe hain
             var canteen = await _context.Canteens
-                .AsNoTracking() // Performance ke liye kyunki hum sirf read kar rahe hain
-                .FirstOrDefaultAsync(c => c.UserId == userId); // FK column name check kar lena
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.UserId == userId);
 
-            // Agar canteen mil gayi toh uski ID bhejein, warna 0
             return canteen?.CanteenId ?? 0;
         }
 
@@ -38,58 +63,48 @@ namespace CanteenX.API.Services.CanteenOwnerService
         {
             try
             {
-                bool canteenExists = await _context.Canteens
-             .AnyAsync(c => c.CanteenId == dto.CanteenId, cancellationToken);
+                var canteen = await _context.Canteens
+                    .AsNoTracking()
+                    .Where(c => c.CanteenId == dto.CanteenId)
+                    .Select(c => new { c.CanteenId, c.CanteenName, c.UserId })
+                    .FirstOrDefaultAsync(cancellationToken);
 
-                if (!canteenExists)
-                {
-                    return false; // Canteen not found
-                }
-                // Handle image upload if provided
+                if (canteen == null)
+                    return false;
+
                 string? imageUrl = null;
                 if (dto.ImageUrl != null && dto.ImageUrl.Length > 0)
                 {
                     const int maxFileSize = 5 * 1024 * 1024;
-                    var allowedExtensions = new[]
-                    {
-                    ".jpg",
-                    ".jpeg",
-                    ".png"
-                };
-                    var extension = Path.GetExtension(dto.ImageUrl?.FileName)
-                                         ?.ToLowerInvariant();
+                    var allowedExtensions = new[] { ".jpg", ".jpeg", ".png" };
+                    var extension = Path.GetExtension(dto.ImageUrl?.FileName)?.ToLowerInvariant();
 
-                    // Extension aur Size ek hi if-condition mein check karein
                     if (string.IsNullOrEmpty(extension) ||
                         !allowedExtensions.Contains(extension) ||
                         dto.ImageUrl?.Length > maxFileSize)
                     {
                         return false;
                     }
-                    var uploadsFolder = Path.Combine(_environment.WebRootPath, "uploads","items");
+
+                    var uploadsFolder = Path.Combine(_environment.WebRootPath, "uploads", "items");
                     if (!Directory.Exists(uploadsFolder))
-                    {
                         Directory.CreateDirectory(uploadsFolder);
-                    }
-                    // 1. Item Name ko sanitize karna (special characters aur spaces hatane ke liye)
+
                     var sanitizedItemName = string.IsNullOrWhiteSpace(dto.ItemName)
                         ? "menuitems"
                         : new string(dto.ItemName.Where(char.IsLetterOrDigit).ToArray()).ToLower();
 
-                    // 2. Current Date aur Time
                     var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-
-                    // 3. ItemName, CanteenId, aur Timestamp ko combine karke unique file name banana
                     var fileName = $"{sanitizedItemName}_{dto.CanteenId}_{timestamp}{extension}";
                     var filepath = Path.Combine(uploadsFolder, fileName);
+
                     using (var stream = new FileStream(filepath, FileMode.Create))
                     {
-                        await dto.ImageUrl!.CopyToAsync(stream);
+                        await dto.ImageUrl!.CopyToAsync(stream, cancellationToken);
                     }
                     imageUrl = $"/uploads/items/{fileName}";
-
                 }
-                // Create a new MenuItem entity
+
                 var menuItem = new MenuItems
                 {
                     CanteenId = dto.CanteenId,
@@ -98,21 +113,30 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     ImageUrl = imageUrl,
                     IsAvailable = dto.IsAvailable
                 };
-                // Add the new menu item to the database
-               await _context.MenuItems.AddAsync(menuItem);
+
+                await _context.MenuItems.AddAsync(menuItem, cancellationToken);
                 await _context.SaveChangesAsync(cancellationToken);
-                return true; // Successfully added the menu item
+
+                var ownerName = await ResolveOwnerNameAsync(canteen.UserId, canteen.CanteenName, cancellationToken);
+                await _auditLog.LogAsync(
+                    canteen.UserId ?? "canteen-owner",
+                    ownerName,
+                    RoleCanteenOwner,
+                    "MenuUpdate",
+                    "MenuItem",
+                    menuItem.MenuItemId.ToString(),
+                    $"Added menu item '{menuItem.ItemName}' (₹{menuItem.Price}, Available: {menuItem.IsAvailable}) in {canteen.CanteenName}.",
+                    cancellationToken);
+
+                return true;
             }
             catch (OperationCanceledException)
             {
-                // Handle cancellation gracefully
                 return false;
             }
             catch (Exception)
             {
-                // Log the exception (you can use a logging framework here)
-                // _logger.LogError(ex, "An error occurred while adding a menu item.");
-                return false; // Indicate failure
+                return false;
             }
         }
 
@@ -126,23 +150,19 @@ namespace CanteenX.API.Services.CanteenOwnerService
                                  where user.Id == userId
                                  select new CanteenProfileDto
                                  {
-                                     Id = user.Id,                                                                                   
+                                     Id = user.Id,
                                      Email = user.Email ?? string.Empty,
                                      PhoneNumber = user.PhoneNumber ?? string.Empty,
-
-
                                      CanteenId = canteen.CanteenId,
                                      CanteenName = canteen.CanteenName,
                                      ImageUrl = canteen.ImageUrl ?? string.Empty,
                                      IsActive = canteen.IsActive ?? false
-
                                  }).FirstOrDefaultAsync(cancellationToken);
 
             return profile;
         }
 
-
-        public async Task<CanteenOwnerDashboardDto?> GetDashboardAsync(string ownerUserId,CancellationToken cancellationToken = default)
+        public async Task<CanteenOwnerDashboardDto?> GetDashboardAsync(string ownerUserId, CancellationToken cancellationToken = default)
         {
             var canteen = await _context.Canteens
                 .AsNoTracking()
@@ -162,12 +182,10 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     ? amount
                     : 0m;
 
-            // IST (UTC + 5:30) ke hisaab se aaj ki start timing
             var nowUtc = DateTime.UtcNow;
             var todayIst = nowUtc.AddMinutes(330).Date;
             var todayStartUtc = todayIst.AddMinutes(-330);
 
-            // 1. Menu stats
             var menuStats = await _context.MenuItems
                 .AsNoTracking()
                 .Where(m => m.CanteenId == canteenId)
@@ -177,7 +195,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
             int totalMenuItems = menuStats.Count;
             int availableMenuItems = menuStats.Count(m => m.IsAvailable);
 
-            // 2. Paid & Active CanteenOrders (Subtotal string hone ki wajah se C# mein parse/sum kiya hai)
             var paidOrders = await _context.CanteenOrders
                 .AsNoTracking()
                 .Where(co => co.CanteenId == canteenId
@@ -196,7 +213,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 .Sum(co => ParseAmount(co.Subtotal));
             int todayOrdersCount = paidOrders.Count(co => co.CreatedAt >= todayStartUtc);
 
-            // 3. Live Kitchen & Ready Queue (Order Placed / Preparing / Ready)
             var liveTrackings = await _context.OrderTrackings
                 .AsNoTracking()
                 .Where(t => t.CanteenOrder.CanteenId == canteenId
@@ -232,7 +248,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 ItemsSummary = string.Join(", ", t.Items.Select(i => $"{i.ItemName} x{i.Quantity}"))
             }).ToList();
 
-            // 4. Top 5 Selling Items
             var paidOrderItems = await _context.OrderItems
                 .AsNoTracking()
                 .Where(oi => oi.CanteenOrder.CanteenId == canteenId
@@ -260,7 +275,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 .Take(5)
                 .ToList();
 
-            // 5. Recent 8 Orders
             var recentTrackingRows = await _context.OrderTrackings
                 .AsNoTracking()
                 .Where(t => t.CanteenOrder.CanteenId == canteenId
@@ -307,8 +321,13 @@ namespace CanteenX.API.Services.CanteenOwnerService
             };
         }
 
-
-        public async Task<CanteenTransactionsResponseDto?> GetTransactionsAsync(string ownerUserId,string? paymentStatus = null,string? search = null,int page = 1,int pageSize = 10,CancellationToken cancellationToken = default)
+        public async Task<CanteenTransactionsResponseDto?> GetTransactionsAsync(
+            string ownerUserId,
+            string? paymentStatus = null,
+            string? search = null,
+            int page = 1,
+            int pageSize = 10,
+            CancellationToken cancellationToken = default)
         {
             var canteen = await _context.Canteens
                 .AsNoTracking()
@@ -329,7 +348,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     ? amount
                     : 0m;
 
-            // 1. Summary KPIs
             var todayStartUtc = DateTime.UtcNow.AddMinutes(330).Date.AddMinutes(-330);
 
             var summaryRows = await _context.CanteenOrders
@@ -354,10 +372,8 @@ namespace CanteenX.API.Services.CanteenOwnerService
 
             decimal pendingAmount = summaryRows
                 .Where(r => string.Equals(r.PaymentStatus, "Pending", StringComparison.OrdinalIgnoreCase))
-
                 .Sum(r => ParseAmount(r.Subtotal));
 
-            // 2. Filtered Query
             var query = _context.CanteenOrders
                 .AsNoTracking()
                 .Where(co => co.CanteenId == canteen.CanteenId && co.Order.IsActive);
@@ -383,12 +399,10 @@ namespace CanteenX.API.Services.CanteenOwnerService
                         (p.RazorPayOrderId != null && p.RazorPayOrderId.Contains(term))));
             }
 
-            // 3. Pagination Metadata
             int totalRecords = await query.CountAsync(cancellationToken);
             int totalPages = Math.Max(1, (int)Math.Ceiling(totalRecords / (double)pageSize));
             if (page > totalPages) page = totalPages;
 
-            // 4. Current Page Records
             var pagedRows = await query
                 .OrderByDescending(co => co.CreatedAt)
                 .Skip((page - 1) * pageSize)
@@ -465,8 +479,13 @@ namespace CanteenX.API.Services.CanteenOwnerService
             };
         }
 
-
-        public async Task<CanteenOrderHistoryResponseDto?> GetOrderHistoryAsync(string ownerUserId,string? stage = null,string? search = null,int page = 1,int pageSize = 10,CancellationToken cancellationToken = default)
+        public async Task<CanteenOrderHistoryResponseDto?> GetOrderHistoryAsync(
+            string ownerUserId,
+            string? stage = null,
+            string? search = null,
+            int page = 1,
+            int pageSize = 10,
+            CancellationToken cancellationToken = default)
         {
             var canteen = await _context.Canteens
                 .AsNoTracking()
@@ -487,18 +506,13 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     ? amount
                     : 0m;
 
-            // Sirf confirmed / paid orders ko Order History mein include karein
             var baseQuery = _context.CanteenOrders
                 .AsNoTracking()
-                .Where(co => co.CanteenId == canteen.CanteenId
-                         );
+                .Where(co => co.CanteenId == canteen.CanteenId);
 
-          
             var todayStartUtc = DateTime.UtcNow.AddMinutes(330).Date.AddMinutes(-330);
 
-            // 1. Overall KPI Summary
             var summaryRows = await baseQuery
-                
                 .Select(co => new
                 {
                     co.Subtotal,
@@ -520,15 +534,14 @@ namespace CanteenX.API.Services.CanteenOwnerService
             decimal totalOrderValue = summaryRows
                 .Where(r =>
                 {
-                    var stage = r.TrackingStage ?? r.OrderStatus;
+                    var st = r.TrackingStage ?? r.OrderStatus;
                     bool isConfirmed = string.Equals(r.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase)
-                                       && !string.Equals(stage, "Pending", StringComparison.OrdinalIgnoreCase)
-                                       && !string.Equals(stage, "Cancelled", StringComparison.OrdinalIgnoreCase);
+                                       && !string.Equals(st, "Pending", StringComparison.OrdinalIgnoreCase)
+                                       && !string.Equals(st, "Cancelled", StringComparison.OrdinalIgnoreCase);
 
                     return r.CreatedAt >= todayStartUtc && isConfirmed;
                 }).Sum(r => ParseAmount(r.Subtotal));
 
-            // 2. Stage & Search Filters
             var query = baseQuery;
 
             if (!string.IsNullOrWhiteSpace(stage) &&
@@ -554,12 +567,10 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     (co.Order.User.Email != null && co.Order.User.Email.Contains(term)));
             }
 
-            // 3. Pagination Metadata
             int totalRecords = await query.CountAsync(cancellationToken);
             int totalPages = Math.Max(1, (int)Math.Ceiling(totalRecords / (double)pageSize));
             if (page > totalPages) page = totalPages;
 
-            // 4. Current Page Data
             var pagedRows = await query
                 .OrderByDescending(co => co.CreatedAt)
                 .Skip((page - 1) * pageSize)
@@ -602,9 +613,9 @@ namespace CanteenX.API.Services.CanteenOwnerService
 
                 var customerDisplay = !string.IsNullOrWhiteSpace(r.FullName)
                     ? r.FullName
-                    :!string.IsNullOrWhiteSpace(r.UserName)
-                    ? r.UserEmail!.Split('@')[0]
-                    : (r.UserName ?? "Student");
+                    : !string.IsNullOrWhiteSpace(r.UserEmail)
+                        ? r.UserEmail.Split('@')[0]
+                        : (r.UserName ?? "Student");
 
                 return new CanteenOrderHistoryItemDto
                 {
@@ -639,8 +650,13 @@ namespace CanteenX.API.Services.CanteenOwnerService
             };
         }
 
-
-        public async Task<CanteenMenuItemsResponseDto?> GetAllMenuItemsAsync( string ownerUserId,string? availability = null,string? search = null,int page = 1,int pageSize = 10,CancellationToken cancellationToken = default)
+        public async Task<CanteenMenuItemsResponseDto?> GetAllMenuItemsAsync(
+            string ownerUserId,
+            string? availability = null,
+            string? search = null,
+            int page = 1,
+            int pageSize = 10,
+            CancellationToken cancellationToken = default)
         {
             var canteen = await _context.Canteens
                 .AsNoTracking()
@@ -665,7 +681,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 .AsNoTracking()
                 .Where(m => m.CanteenId == canteen.CanteenId);
 
-            // 1. Overall KPI Counts
             var allFlags = await baseQuery
                 .Select(m => m.IsAvailable == true)
                 .ToListAsync(cancellationToken);
@@ -674,7 +689,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
             int availableItemsCount = allFlags.Count(x => x);
             int outOfStockItemsCount = totalItemsCount - availableItemsCount;
 
-            // 2. Availability & Search Filters
             var query = baseQuery;
 
             if (!string.IsNullOrWhiteSpace(availability) &&
@@ -698,12 +712,10 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     m.Price.Contains(term));
             }
 
-            // 3. Pagination Metadata
             int totalRecords = await query.CountAsync(cancellationToken);
             int totalPages = Math.Max(1, (int)Math.Ceiling(totalRecords / (double)pageSize));
             if (page > totalPages) page = totalPages;
 
-            // 4. Current Page Items
             var rows = await query
                 .OrderByDescending(m => m.MenuItemId)
                 .Skip((page - 1) * pageSize)
@@ -745,7 +757,11 @@ namespace CanteenX.API.Services.CanteenOwnerService
             };
         }
 
-        public async Task<(bool Success, string Message)> UpdateMenuItemAsync(string ownerUserId,int menuItemId,UpdateMenuItemDto dto,CancellationToken cancellationToken = default)
+        public async Task<(bool Success, string Message)> UpdateMenuItemAsync(
+            string ownerUserId,
+            int menuItemId,
+            UpdateMenuItemDto dto,
+            CancellationToken cancellationToken = default)
         {
             var canteen = await _context.Canteens
                 .AsNoTracking()
@@ -760,7 +776,10 @@ namespace CanteenX.API.Services.CanteenOwnerService
             if (menuItem == null)
                 return (false, "Menu item not found or access denied.");
 
-            // Agar nayi image upload hui hai toh validate karke save karein
+            var oldName = menuItem.ItemName;
+            var oldPrice = menuItem.Price;
+            var oldAvailable = menuItem.IsAvailable == true;
+
             if (dto.ImageFile != null && dto.ImageFile.Length > 0)
             {
                 const int maxFileSize = 5 * 1024 * 1024;
@@ -790,7 +809,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     await dto.ImageFile.CopyToAsync(stream, cancellationToken);
                 }
 
-                // Purani image file delete karein
                 if (!string.IsNullOrWhiteSpace(menuItem.ImageUrl) &&
                     menuItem.ImageUrl.StartsWith("/uploads/", StringComparison.OrdinalIgnoreCase))
                 {
@@ -807,12 +825,25 @@ namespace CanteenX.API.Services.CanteenOwnerService
             menuItem.IsAvailable = dto.IsAvailable;
 
             await _context.SaveChangesAsync(cancellationToken);
+
+            var ownerName = await ResolveOwnerNameAsync(ownerUserId, canteen.CanteenName, cancellationToken);
+            await _auditLog.LogAsync(
+                ownerUserId,
+                ownerName,
+                RoleCanteenOwner,
+                "MenuUpdate",
+                "MenuItem",
+                menuItem.MenuItemId.ToString(),
+                $"Updated '{oldName}' -> '{menuItem.ItemName}', Price: ₹{oldPrice} -> ₹{menuItem.Price}, Available: {oldAvailable} -> {menuItem.IsAvailable} ({canteen.CanteenName}).",
+                cancellationToken);
+
             return (true, "Menu item updated successfully.");
         }
 
-
-
-        public async Task<(bool Success, string Message)> DeleteMenuItemAsync(string ownerUserId,int menuItemId,CancellationToken cancellationToken = default)
+        public async Task<(bool Success, string Message)> DeleteMenuItemAsync(
+            string ownerUserId,
+            int menuItemId,
+            CancellationToken cancellationToken = default)
         {
             var canteen = await _context.Canteens
                 .AsNoTracking()
@@ -827,7 +858,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
             if (menuItem == null)
                 return (false, "Menu item not found or access denied.");
 
-            // Check karein ki item pehle kisi order mein use toh nahi hua hai
             bool hasOrders = await _context.OrderItems
                 .AnyAsync(oi => oi.MenuItemId == menuItemId, cancellationToken);
 
@@ -836,11 +866,13 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 return (false, "Cannot delete this item because students have already ordered it. Mark it as 'Out of Stock' instead.");
             }
 
+            var deletedName = menuItem.ItemName;
+            var deletedPrice = menuItem.Price;
             var imageUrl = menuItem.ImageUrl;
+
             _context.MenuItems.Remove(menuItem);
             await _context.SaveChangesAsync(cancellationToken);
 
-            // Physical image cleanup
             if (!string.IsNullOrWhiteSpace(imageUrl) &&
                 imageUrl.StartsWith("/uploads/", StringComparison.OrdinalIgnoreCase))
             {
@@ -849,11 +881,25 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     File.Delete(filePath);
             }
 
+            var ownerName = await ResolveOwnerNameAsync(ownerUserId, canteen.CanteenName, cancellationToken);
+            await _auditLog.LogAsync(
+                ownerUserId,
+                ownerName,
+                RoleCanteenOwner,
+                "MenuUpdate",
+                "MenuItem",
+                menuItemId.ToString(),
+                $"Deleted menu item '{deletedName}' (₹{deletedPrice}) from {canteen.CanteenName}.",
+                cancellationToken);
+
             return (true, "Menu item deleted successfully.");
         }
 
-
-        public async Task<CanteenMonthlyReportDto?> GetMonthlyReportAsync(string ownerUserId,int? year = null,int? month = null,CancellationToken cancellationToken = default)
+        public async Task<CanteenMonthlyReportDto?> GetMonthlyReportAsync(
+            string ownerUserId,
+            int? year = null,
+            int? month = null,
+            CancellationToken cancellationToken = default)
         {
             var canteen = await _context.Canteens
                 .AsNoTracking()
@@ -883,7 +929,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
             var nextMonthStartUtc = nextMonthStartIst.AddMinutes(-330);
             var prevMonthStartUtc = prevMonthStartIst.AddMinutes(-330);
 
-            // Current aur Previous dono mahine ka data ek hi query mein fetch karein
             var rawOrders = await _context.CanteenOrders
                 .AsNoTracking()
                 .Where(co => co.CanteenId == canteen.CanteenId
@@ -937,7 +982,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
             int totalItemsSold = currentMonthPaid.Sum(o => o.Items.Sum(i => i.Quantity));
             decimal avgOrderValue = paidOrdersCount > 0 ? Math.Round(totalRevenue / paidOrdersCount, 2) : 0m;
 
-            // 1. Day-by-day stats (1 se month ke last day tak)
             int daysInMonth = DateTime.DaysInMonth(targetYear, targetMonth);
             var paidByIstDay = currentMonthPaid
                 .GroupBy(o => o.CreatedAt.AddMinutes(330).Day)
@@ -964,7 +1008,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 .OrderByDescending(d => d.Revenue)
                 .FirstOrDefault(d => d.Revenue > 0);
 
-            // 2. Top 5 Selling Items of the Month
             var topItems = currentMonthPaid
                 .SelectMany(o => o.Items)
                 .GroupBy(i => new { i.MenuItemId, i.ItemName })
@@ -985,7 +1028,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 .Take(5)
                 .ToList();
 
-            // 3. Payment Method Breakdown
             var paymentMethods = currentMonthPaid
                 .Select(o =>
                 {
@@ -1028,10 +1070,9 @@ namespace CanteenX.API.Services.CanteenOwnerService
             };
         }
 
-
         public async Task<CanteenOwnerMyProfileDto?> GetFullProfileAsync(
-    string ownerUserId,
-    CancellationToken cancellationToken = default)
+            string ownerUserId,
+            CancellationToken cancellationToken = default)
         {
             var user = await _context.Users
                 .AsNoTracking()
@@ -1069,7 +1110,10 @@ namespace CanteenX.API.Services.CanteenOwnerService
             };
         }
 
-        public async Task<(bool Success, string Message, string? NewImageUrl)> UpdateProfileAsync(string ownerUserId,UpdateCanteenOwnerProfileDto dto,CancellationToken cancellationToken = default)
+        public async Task<(bool Success, string Message, string? NewImageUrl)> UpdateProfileAsync(
+            string ownerUserId,
+            UpdateCanteenOwnerProfileDto dto,
+            CancellationToken cancellationToken = default)
         {
             var user = await _context.Users
                 .FirstOrDefaultAsync(u => u.Id == ownerUserId, cancellationToken);
@@ -1083,7 +1127,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
             if (canteen == null)
                 return (false, "Canteen record not found.", null);
 
-            // Optional Canteen Image Upload
             if (dto.ImageFile != null && dto.ImageFile.Length > 0)
             {
                 const int maxFileSize = 5 * 1024 * 1024;
@@ -1113,7 +1156,6 @@ namespace CanteenX.API.Services.CanteenOwnerService
                     await dto.ImageFile.CopyToAsync(stream, cancellationToken);
                 }
 
-                // Purani uploaded image delete karein
                 if (!string.IsNullOrWhiteSpace(canteen.ImageUrl) &&
                     canteen.ImageUrl.StartsWith("/uploads/", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1127,11 +1169,9 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 canteen.ImageUrl = $"/uploads/canteens/{fileName}";
             }
 
-            // Update User fields
             user.FullName = dto.FullName.Trim();
             user.PhoneNumber = string.IsNullOrWhiteSpace(dto.PhoneNumber) ? null : dto.PhoneNumber.Trim();
 
-            // Update Canteen fields
             canteen.CanteenName = dto.CanteenName.Trim();
             canteen.Location = string.IsNullOrWhiteSpace(dto.Location) ? null : dto.Location.Trim();
             canteen.Description = string.IsNullOrWhiteSpace(dto.Description) ? null : dto.Description.Trim();
@@ -1139,6 +1179,16 @@ namespace CanteenX.API.Services.CanteenOwnerService
             canteen.UpdatedAt = DateTime.UtcNow;
 
             await _context.SaveChangesAsync(cancellationToken);
+
+            await _auditLog.LogAsync(
+                ownerUserId,
+                user.FullName ?? user.Email ?? canteen.CanteenName,
+                RoleCanteenOwner,
+                "ProfileUpdate",
+                "Canteen",
+                canteen.CanteenId.ToString(),
+                $"Updated canteen profile '{canteen.CanteenName}' (Status: {(dto.IsActive ? "Open" : "Offline")}).",
+                cancellationToken);
 
             return (true, "Profile updated successfully.", canteen.ImageUrl);
         }
@@ -1157,6 +1207,17 @@ namespace CanteenX.API.Services.CanteenOwnerService
             canteen.IsActive = isActive;
             canteen.UpdatedAt = DateTime.UtcNow;
             await _context.SaveChangesAsync(cancellationToken);
+
+            var ownerName = await ResolveOwnerNameAsync(ownerUserId, canteen.CanteenName, cancellationToken);
+            await _auditLog.LogAsync(
+                ownerUserId,
+                ownerName,
+                RoleCanteenOwner,
+                "ToggleCanteen",
+                "Canteen",
+                canteen.CanteenId.ToString(),
+                $"Switched '{canteen.CanteenName}' {(isActive ? "OPEN (Accepting Orders)" : "OFFLINE")}.",
+                cancellationToken);
 
             var msg = isActive
                 ? "Canteen is now Open & Accepting Orders."
@@ -1180,8 +1241,16 @@ namespace CanteenX.API.Services.CanteenOwnerService
                 return (false, string.IsNullOrWhiteSpace(errorMsg) ? "Failed to change password." : errorMsg);
             }
 
+            await _auditLog.LogAsync(
+                ownerUserId,
+                user.FullName ?? user.Email ?? "Canteen Owner",
+                RoleCanteenOwner,
+                "PasswordReset",
+                "Account",
+                ownerUserId,
+                $"Canteen Owner changed account password ({user.Email}).");
+
             return (true, "Password changed successfully.");
         }
-
     }
 }

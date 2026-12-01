@@ -1,6 +1,7 @@
 ﻿using CanteenX.API.Data;
 using CanteenX.API.DTOs.CanteenOwner;
 using CanteenX.API.Model;
+using CanteenX.API.Services.Audit;
 using Microsoft.EntityFrameworkCore;
 
 namespace CanteenX.API.Services.NotificationService
@@ -8,11 +9,37 @@ namespace CanteenX.API.Services.NotificationService
     public class NotificatioService : INotificationService
     {
         private readonly CanteenxdbContext _context;
+        private readonly IAuditLogService _auditLog;
 
-        public NotificatioService(CanteenxdbContext context)
+        public NotificatioService(
+            CanteenxdbContext context,
+            IAuditLogService auditLog)
         {
             _context = context;
+            _auditLog = auditLog;
         }
+
+        private async Task<string> ResolveUserNameAsync(
+            string? userId,
+            string fallback,
+            CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(userId))
+                return fallback;
+
+            var user = await _context.Users
+                .AsNoTracking()
+                .Where(u => u.Id == userId)
+                .Select(u => new { u.FullName, u.Email })
+                .FirstOrDefaultAsync(ct);
+
+            var name = !string.IsNullOrWhiteSpace(user?.FullName)
+                ? user.FullName
+                : user?.Email;
+
+            return string.IsNullOrWhiteSpace(name) ? fallback : name;
+        }
+
         // ==================== CANTEEN OWNER ====================
 
         public async Task<CanteenNotificationsResponseDto?> GetOwnerNotificationsAsync(
@@ -156,10 +183,19 @@ namespace CanteenX.API.Services.NotificationService
             await _context.CanteenNotifications.AddAsync(entity, ct);
             await _context.SaveChangesAsync(ct);
 
+            var ownerName = await ResolveUserNameAsync(ownerUserId, canteen.CanteenName, ct);
+            await _auditLog.LogAsync(
+                ownerUserId,
+                ownerName,
+                "CanteenOwner",
+                "NotificationSent",
+                "Notification",
+                entity.NotificationId.ToString(),
+                $"Sent message to Admin from '{canteen.CanteenName}': \"{entity.Title}\".",
+                ct);
+
             return (true, "Message sent to Admin successfully.");
         }
-
-
 
         public async Task<(bool Success, string Message)> ReplyByOwnerAsync(
             string ownerUserId,
@@ -183,7 +219,6 @@ namespace CanteenX.API.Services.NotificationService
             if (parent == null)
                 return (false, "Original notification thread not found.");
 
-            // Mark parent & existing replies as read for owner, unread for admin
             parent.IsReadByOwner = true;
             parent.IsReadByAdmin = false;
             parent.IsClearedByAdmin = false;
@@ -205,9 +240,19 @@ namespace CanteenX.API.Services.NotificationService
             await _context.CanteenNotifications.AddAsync(reply, ct);
             await _context.SaveChangesAsync(ct);
 
+            var ownerName = await ResolveUserNameAsync(ownerUserId, canteen.CanteenName, ct);
+            await _auditLog.LogAsync(
+                ownerUserId,
+                ownerName,
+                "CanteenOwner",
+                "NotificationReply",
+                "Notification",
+                parent.NotificationId.ToString(),
+                $"Replied to Admin on thread \"{parent.Title}\" ({canteen.CanteenName}).",
+                ct);
+
             return (true, "Reply sent to Admin.");
         }
-
 
         public async Task<bool> MarkReadByOwnerAsync(string ownerUserId, int notificationId, CancellationToken ct = default)
         {
@@ -228,7 +273,6 @@ namespace CanteenX.API.Services.NotificationService
             return true;
         }
 
-
         public async Task<bool> MarkAllReadByOwnerAsync(string ownerUserId, CancellationToken ct = default)
         {
             var canteen = await _context.Canteens.AsNoTracking()
@@ -245,7 +289,6 @@ namespace CanteenX.API.Services.NotificationService
             await _context.SaveChangesAsync(ct);
             return true;
         }
-
 
         public async Task<bool> ClearByOwnerAsync(string ownerUserId, int notificationId, CancellationToken ct = default)
         {
@@ -287,8 +330,6 @@ namespace CanteenX.API.Services.NotificationService
             await _context.SaveChangesAsync(ct);
             return true;
         }
-
-
 
         // ==================== ADMIN ====================
 
@@ -346,14 +387,63 @@ namespace CanteenX.API.Services.NotificationService
             }).ToList();
         }
 
-
         public async Task<(bool Success, string Message)> SendAdminNotificationAsync(
             string adminUserId,
             AdminSendNotificationDto dto,
             CancellationToken ct = default)
         {
-            bool canteenExists = await _context.Canteens.AnyAsync(c => c.CanteenId == dto.CanteenId, ct);
-            if (!canteenExists)
+            var adminName = await ResolveUserNameAsync(adminUserId, "Admin", ct);
+
+            // Broadcast Mode: CanteenId == 0 -> Send to ALL registered canteens
+            if (dto.CanteenId == 0)
+            {
+                var allCanteenIds = await _context.Canteens
+                    .AsNoTracking()
+                    .Select(c => c.CanteenId)
+                    .ToListAsync(ct);
+
+                if (!allCanteenIds.Any())
+                    return (false, "No canteens found to broadcast.");
+
+                var nowUtc = DateTime.UtcNow;
+                var cleanTitle = dto.Title.Trim();
+                var batch = allCanteenIds.Select(cid => new CanteenNotification
+                {
+                    CanteenId = cid,
+                    ParentNotificationId = null,
+                    SenderRole = "Admin",
+                    SenderUserId = adminUserId,
+                    Title = $"[Broadcast] {cleanTitle}",
+                    Message = dto.Message.Trim(),
+                    IsReadByOwner = false,
+                    IsReadByAdmin = true,
+                    CreatedAt = nowUtc
+                }).ToList();
+
+                await _context.CanteenNotifications.AddRangeAsync(batch, ct);
+                await _context.SaveChangesAsync(ct);
+
+                await _auditLog.LogAsync(
+                    adminUserId,
+                    adminName,
+                    "Admin",
+                    "AdminBroadcast",
+                    "Notification",
+                    "ALL",
+                    $"Broadcasted \"{cleanTitle}\" to all {batch.Count} canteens.",
+                    ct);
+
+                return (true, $"Broadcast sent to all {batch.Count} canteens successfully.");
+            }
+
+            // Single Canteen Mode
+            var targetCanteen = await _context.Canteens
+                .AsNoTracking()
+                .Where(c => c.CanteenId == dto.CanteenId)
+                .Select(c => new { c.CanteenId, c.CanteenName })
+                .FirstOrDefaultAsync(ct);
+
+            if (targetCanteen == null)
                 return (false, "Selected canteen does not exist.");
 
             var entity = new CanteenNotification
@@ -372,9 +462,18 @@ namespace CanteenX.API.Services.NotificationService
             await _context.CanteenNotifications.AddAsync(entity, ct);
             await _context.SaveChangesAsync(ct);
 
+            await _auditLog.LogAsync(
+                adminUserId,
+                adminName,
+                "Admin",
+                "NotificationSent",
+                "Notification",
+                entity.NotificationId.ToString(),
+                $"Sent notification \"{entity.Title}\" to '{targetCanteen.CanteenName}'.",
+                ct);
+
             return (true, "Notification sent to canteen successfully.");
         }
-
 
         public async Task<(bool Success, string Message)> ReplyByAdminAsync(
             string adminUserId,
@@ -384,6 +483,7 @@ namespace CanteenX.API.Services.NotificationService
         {
             var parent = await _context.CanteenNotifications
                 .Include(n => n.Replies)
+                .Include(n => n.Canteen)
                 .FirstOrDefaultAsync(n => n.NotificationId == parentNotificationId && n.ParentNotificationId == null, ct);
 
             if (parent == null)
@@ -391,7 +491,7 @@ namespace CanteenX.API.Services.NotificationService
 
             parent.IsReadByAdmin = true;
             parent.IsReadByOwner = false;
-            parent.IsClearedByOwner = false; // Wapas owner ke inbox mein show hoga
+            parent.IsClearedByOwner = false;
             foreach (var r in parent.Replies) r.IsReadByAdmin = true;
 
             var reply = new CanteenNotification
@@ -410,6 +510,17 @@ namespace CanteenX.API.Services.NotificationService
             await _context.CanteenNotifications.AddAsync(reply, ct);
             await _context.SaveChangesAsync(ct);
 
+            var adminName = await ResolveUserNameAsync(adminUserId, "Admin", ct);
+            await _auditLog.LogAsync(
+                adminUserId,
+                adminName,
+                "Admin",
+                "NotificationReply",
+                "Notification",
+                parent.NotificationId.ToString(),
+                $"Replied to '{parent.Canteen?.CanteenName ?? "Canteen"}' on thread \"{parent.Title}\".",
+                ct);
+
             return (true, "Reply sent to Canteen Owner.");
         }
 
@@ -425,7 +536,6 @@ namespace CanteenX.API.Services.NotificationService
             await _context.SaveChangesAsync(ct);
             return true;
         }
-
 
         public async Task<List<CanteenDropdownDto>> GetCanteensDropdownAsync(CancellationToken ct = default)
         {
@@ -455,14 +565,5 @@ namespace CanteenX.API.Services.NotificationService
             await _context.SaveChangesAsync(ct);
             return true;
         }
-
-
-
-
-
-
-
-
-
     }
 }

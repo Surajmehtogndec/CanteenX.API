@@ -4,7 +4,6 @@ using CanteenX.API.Model;
 using CanteenX.API.Services.Order;
 using Microsoft.EntityFrameworkCore;
 using System.Globalization;
-using static Microsoft.EntityFrameworkCore.DbLoggerCategory;
 
 namespace CanteenX.API.Services
 {
@@ -20,10 +19,28 @@ namespace CanteenX.API.Services
         // ==========================================
         // 1. CREATE ORDER
         // ==========================================
-        public async Task<OrderResponseDto> CreateOrderAsync(string userId,CheckoutRequestDto request, CancellationToken cancellationToken = default)
+        public async Task<OrderResponseDto> CreateOrderAsync(
+            string userId,
+            CheckoutRequestDto request,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(userId))
                 throw new ArgumentException("Invalid user.");
+
+            // Platform Maintenance Mode Check
+            var platformSettings = await _context.SystemSettings
+                .AsNoTracking()
+                .OrderBy(s => s.SettingId)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (platformSettings != null && platformSettings.IsMaintenanceMode)
+            {
+                var maintenanceMsg = string.IsNullOrWhiteSpace(platformSettings.MaintenanceMessage)
+                    ? "CanteenX is currently under scheduled maintenance. Ordering will resume shortly."
+                    : platformSettings.MaintenanceMessage;
+
+                throw new InvalidOperationException(maintenanceMsg);
+            }
 
             if (request == null || request.Items == null || !request.Items.Any())
                 throw new ArgumentException("Your cart is empty.");
@@ -117,7 +134,6 @@ namespace CanteenX.API.Services
                 };
 
                 _context.Orders.Add(order);
-
                 await _context.SaveChangesAsync(cancellationToken);
 
                 // Group ordered items by CanteenId
@@ -140,7 +156,6 @@ namespace CanteenX.API.Services
                     };
 
                     _context.CanteenOrders.Add(canteenOrder);
-
                     await _context.SaveChangesAsync(cancellationToken);
 
                     // Create individual OrderItems
@@ -154,7 +169,7 @@ namespace CanteenX.API.Services
                             UnitPrice = line.UnitPrice.ToString(
                                 "0.00", CultureInfo.InvariantCulture),
                             Quantity = line.Quantity,
-                            SubTotal = line.Subtotal.ToString("0.00",CultureInfo.InvariantCulture)
+                            SubTotal = line.Subtotal.ToString("0.00", CultureInfo.InvariantCulture)
                         };
 
                         _context.OrderItems.Add(orderItem);
@@ -185,7 +200,10 @@ namespace CanteenX.API.Services
         // ==========================================
         // 2. GET ORDER BY ID
         // ==========================================
-        public async Task<OrderDetailsResponseDto?> GetOrderByIdAsync(int orderId,string userId,CancellationToken cancellationToken = default)
+        public async Task<OrderDetailsResponseDto?> GetOrderByIdAsync(
+            int orderId,
+            string userId,
+            CancellationToken cancellationToken = default)
         {
             var order = await _context.Orders
                 .AsNoTracking()
@@ -213,7 +231,7 @@ namespace CanteenX.API.Services
                     {
                         CanteenOrderId = co.CanteenOrderId,
                         CanteenId = co.CanteenId,
-                        CanteenName = co.Canteen.CanteenName,
+                        CanteenName = co.Canteen != null ? co.Canteen.CanteenName : "Canteen",
                         SubTotal = co.Subtotal,
                         OrderStatus = co.OrderStatus,
 
@@ -234,50 +252,52 @@ namespace CanteenX.API.Services
         // ==========================================
         // 3. GET MY ORDERS
         // ==========================================
-        public async Task<List<OrderDetailsResponseDto>> GetMyOrdersAsync(string userId,CancellationToken cancellationToken = default)
+        public async Task<List<OrderDetailsResponseDto>> GetMyOrdersAsync(
+            string userId,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(userId))
                 throw new ArgumentException("Invalid Users..");
 
-      
             return await _context.Orders
-            .AsNoTracking()
-            .Where(x => x.UserId == userId && x.IsActive== true)
-            .OrderByDescending(x => x.CreatedAt)
-            .Select(order => new OrderDetailsResponseDto
-            {
-
-            OrderId = order.OrderId,
-            TotalAmount = order.TotalAmount,
-            OrderStatus = order.OrderStatus,
-            PaymentStatus = order.PaymentStatus,
-            CreatedAt = order.CreatedAt,
-            CanteenOrders = order.CanteenOrders.Select(co => new CanteenOrderResponseDto
-            {
-
-                CanteenOrderId = co.CanteenOrderId,
-                CanteenId = co.CanteenId,
-                CanteenName = co.Canteen != null ? co.Canteen.CanteenName : "Canteen",
-                SubTotal = co.Subtotal,
-                OrderStatus = co.OrderStatus,
-                Items = co.OrderItems.Select(oi => new OrderItemResponseDto
+                .AsNoTracking()
+                .Where(x => x.UserId == userId && x.IsActive == true)
+                .OrderByDescending(x => x.CreatedAt)
+                .Select(order => new OrderDetailsResponseDto
                 {
-                    OrderItemId = oi.OrderItemId,
-                    MenuItemId = oi.MenuItemId,
-                    ItemName = oi.ItemName,
-                    UnitPrice = oi.UnitPrice ?? "0.00",
-                    Quantity = oi.Quantity,
-                    SubTotal = oi.SubTotal
-                }).ToList()
-            }).ToList()
-        })
-        .ToListAsync(cancellationToken);
+                    OrderId = order.OrderId,
+                    TotalAmount = order.TotalAmount,
+                    OrderStatus = order.OrderStatus,
+                    PaymentStatus = order.PaymentStatus,
+                    CreatedAt = order.CreatedAt,
+                    CanteenOrders = order.CanteenOrders.Select(co => new CanteenOrderResponseDto
+                    {
+                        CanteenOrderId = co.CanteenOrderId,
+                        CanteenId = co.CanteenId,
+                        CanteenName = co.Canteen != null ? co.Canteen.CanteenName : "Canteen",
+                        SubTotal = co.Subtotal,
+                        OrderStatus = co.OrderStatus,
+                        Items = co.OrderItems.Select(oi => new OrderItemResponseDto
+                        {
+                            OrderItemId = oi.OrderItemId,
+                            MenuItemId = oi.MenuItemId,
+                            ItemName = oi.ItemName,
+                            UnitPrice = oi.UnitPrice ?? "0.00",
+                            Quantity = oi.Quantity,
+                            SubTotal = oi.SubTotal
+                        }).ToList()
+                    }).ToList()
+                })
+                .ToListAsync(cancellationToken);
         }
 
         // ==========================================
         // 4. CANCEL ORDER
         // ==========================================
-        public async Task<bool> CancelOrderAsync(int orderId,string userId,CancellationToken cancellationToken = default)
+        public async Task<bool> CancelOrderAsync(
+            int orderId,
+            string userId,
+            CancellationToken cancellationToken = default)
         {
             var order = await _context.Orders
                 .Include(x => x.CanteenOrders)
@@ -305,36 +325,39 @@ namespace CanteenX.API.Services
             }
 
             await _context.SaveChangesAsync(cancellationToken);
-
             return true;
         }
 
-        public async Task<(bool Success, string Message)> DeleteOrderAsync(int orderId, string userId,CancellationToken cancellationToken = default)
+        public async Task<(bool Success, string Message)> DeleteOrderAsync(
+            int orderId,
+            string userId,
+            CancellationToken cancellationToken = default)
         {
             var order = await _context.Orders
-            .FirstOrDefaultAsync(x => x.OrderId == orderId && x.UserId == userId && x.IsActive,
-            cancellationToken);
-
+                .FirstOrDefaultAsync(
+                    x => x.OrderId == orderId && x.UserId == userId && x.IsActive,
+                    cancellationToken);
 
             if (order == null)
                 return (false, "Order not found or already deleted.");
 
-
             if (string.Equals(order.OrderStatus, "Preparing", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(order.OrderStatus, "Ready", StringComparison.OrdinalIgnoreCase))
+                string.Equals(order.OrderStatus, "Ready", StringComparison.OrdinalIgnoreCase))
             {
                 return (false, "Active orders currently being prepared cannot be deleted.");
             }
+
             order.IsActive = false;
             order.UpdatedAt = DateTime.UtcNow;
 
-
             await _context.SaveChangesAsync(cancellationToken);
             return (true, "Order deleted successfully.");
-
         }
 
-        public async Task<List<OrderTrackingDto>> GetOrderTrackingAsync(int orderId,string userId,CancellationToken cancellationToken = default)
+        public async Task<List<OrderTrackingDto>> GetOrderTrackingAsync(
+            int orderId,
+            string userId,
+            CancellationToken cancellationToken = default)
         {
             return await _context.OrderTrackings
                 .AsNoTracking()
@@ -357,7 +380,9 @@ namespace CanteenX.API.Services
                 .ToListAsync(cancellationToken);
         }
 
-        public async Task<(bool Success,string Message,VerifyPickupResponseDto? Data)> VerifyPickupQrAsync(string pickupToken, CancellationToken cancellationToken = default)
+        public async Task<(bool Success, string Message, VerifyPickupResponseDto? Data)> VerifyPickupQrAsync(
+            string pickupToken,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(pickupToken))
                 return (false, "Invalid QR code.", null);
@@ -365,12 +390,11 @@ namespace CanteenX.API.Services
             var cleanToken = pickupToken.Trim().ToUpperInvariant();
 
             var tracking = await _context.OrderTrackings
-            .Include(t => t.Order)
-            .Include(t => t.CanteenOrder)
-            .FirstOrDefaultAsync(
-            t => t.PickupToken == cleanToken && t.Order.IsActive,
-            cancellationToken);
-
+                .Include(t => t.Order)
+                .Include(t => t.CanteenOrder)
+                .FirstOrDefaultAsync(
+                    t => t.PickupToken == cleanToken && t.Order.IsActive,
+                    cancellationToken);
 
             if (tracking == null)
                 return (false, "QR code not found or invalid.", null);
@@ -396,7 +420,6 @@ namespace CanteenX.API.Services
                 CurrentStage = tracking.CurrentStage,
                 PickedUpAt = nowUtc
             });
-
         }
     }
 }
