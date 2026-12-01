@@ -27,6 +27,7 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
     public virtual DbSet<Order> Orders { get; set; }
     public virtual DbSet<Payments> Payments { get; set; }
     public virtual DbSet<OrderTracking> OrderTrackings { get; set; }
+    public virtual DbSet<CanteenNotification> CanteenNotifications { get; set; }
     public virtual DbSet<RefreshToken> RefreshTokens { get; set; }
    
 
@@ -457,6 +458,64 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
              .OnDelete(DeleteBehavior.Cascade)
              .HasConstraintName("FK_OrderTracking_CanteenOrders");
 
+        });
+
+        modelBuilder.Entity<CanteenNotification>(entity =>
+        {
+            entity.HasKey(e => e.NotificationId).HasName("PRIMARY");
+
+            entity.ToTable("canteennotifications");
+
+            entity.HasIndex(e => e.CanteenId, "IX_CanteenNotifications_CanteenId");
+            entity.HasIndex(e => e.ParentNotificationId, "IX_CanteenNotifications_ParentId");
+
+            entity.Property(e => e.SenderRole)
+                .HasMaxLength(30)
+                .IsRequired();
+
+            entity.Property(e => e.SenderUserId)
+                .HasMaxLength(255)
+                .IsRequired();
+
+            entity.Property(e => e.Title)
+                .HasMaxLength(150)
+                .IsRequired();
+
+            entity.Property(e => e.Message)
+                .HasColumnType("text")
+                .IsRequired();
+
+            entity.Property(e => e.IsReadByOwner)
+                .HasColumnType("tinyint(1)")
+                .HasDefaultValue(false);
+
+            entity.Property(e => e.IsReadByAdmin)
+                .HasColumnType("tinyint(1)")
+                .HasDefaultValue(false);
+
+            entity.Property(e => e.IsClearedByOwner)
+                .HasColumnType("tinyint(1)")
+                .HasDefaultValue(false);
+
+            entity.Property(e => e.IsClearedByAdmin)
+                .HasColumnType("tinyint(1)")
+                .HasDefaultValue(false);
+
+            entity.Property(e => e.CreatedAt)
+                .HasColumnType("datetime")
+                .HasDefaultValueSql("CURRENT_TIMESTAMP");
+
+            entity.HasOne(d => d.Canteen)
+                .WithMany()
+                .HasForeignKey(d => d.CanteenId)
+                .OnDelete(DeleteBehavior.Cascade)
+                .HasConstraintName("FK_CanteenNotifications_Canteen");
+
+            entity.HasOne(d => d.ParentNotification)
+                .WithMany(p => p.Replies)
+                .HasForeignKey(d => d.ParentNotificationId)
+                .OnDelete(DeleteBehavior.Cascade)
+                .HasConstraintName("FK_CanteenNotifications_Parent");
         });
         OnModelCreatingPartial(modelBuilder);
     }

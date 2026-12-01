@@ -2,6 +2,7 @@
 using CanteenX.API.DTOs.CanteenOwner;
 using CanteenX.API.Services.CanteenOwnerService.Interface;
 using System.Security.Claims;
+using CanteenX.API.Services.NotificationService;
 
 namespace CanteenX.API.Controllers
 {
@@ -10,9 +11,11 @@ namespace CanteenX.API.Controllers
     public class CanteenOwnersController : Controller
     {
         private readonly ICanteenOwnerService _canteenOwnerService;
-        public CanteenOwnersController(ICanteenOwnerService canteenOwnerService)
+        private readonly INotificationService _notificationService;
+        public CanteenOwnersController(ICanteenOwnerService canteenOwnerService, INotificationService notificationService)
         {
             _canteenOwnerService = canteenOwnerService;
+            _notificationService = notificationService;
         }
 
         [HttpGet("my-canteen-id")]
@@ -308,6 +311,97 @@ namespace CanteenX.API.Controllers
 
             return Ok(new { success = true, message });
         }
+
+
+
+
+        [HttpGet("notifications")]
+        public async Task<IActionResult> GetOwnerNotifications([FromQuery] string? filter = null, CancellationToken ct = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            var data = await _notificationService.GetOwnerNotificationsAsync(userId, filter, ct);
+            if (data == null) return NotFound(new { success = false, message = "Canteen not found." });
+
+            return Ok(new { success = true, data });
+        }
+
+        [HttpGet("notifications/unread-count")]
+        public async Task<IActionResult> GetOwnerUnreadCount(CancellationToken ct = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            int count = await _notificationService.GetOwnerUnreadCountAsync(userId, ct);
+            return Ok(new { success = true, unreadCount = count });
+        }
+
+        [HttpPost("notifications/send")]
+        public async Task<IActionResult> OwnerSendMessage([FromBody] OwnerSendMessageDto dto, CancellationToken ct = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            var (success, message) = await _notificationService.SendOwnerMessageToAdminAsync(userId, dto, ct);
+            if (!success) return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+        [HttpPost("notifications/{id:int}/reply")]
+        public async Task<IActionResult> OwnerReply(int id, [FromBody] ReplyNotificationDto dto, CancellationToken ct = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            var (success, message) = await _notificationService.ReplyByOwnerAsync(userId, id, dto.Message, ct);
+            if (!success) return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+        [HttpPatch("notifications/{id:int}/read")]
+        public async Task<IActionResult> OwnerMarkRead(int id, CancellationToken ct = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            await _notificationService.MarkReadByOwnerAsync(userId, id, ct);
+            return Ok(new { success = true });
+        }
+
+        [HttpPatch("notifications/read-all")]
+        public async Task<IActionResult> OwnerMarkAllRead(CancellationToken ct = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            await _notificationService.MarkAllReadByOwnerAsync(userId, ct);
+            return Ok(new { success = true });
+        }
+
+        [HttpDelete("notifications/{id:int}")]
+        public async Task<IActionResult> OwnerClear(int id, CancellationToken ct = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            await _notificationService.ClearByOwnerAsync(userId, id, ct);
+            return Ok(new { success = true, message = "Notification cleared." });
+        }
+
+        [HttpDelete("notifications/clear-all")]
+        public async Task<IActionResult> OwnerClearAll(CancellationToken ct = default)
+        {
+            var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
+
+            await _notificationService.ClearAllByOwnerAsync(userId, ct);
+            return Ok(new { success = true, message = "All notifications cleared." });
+        }
+
+
 
     }
 }

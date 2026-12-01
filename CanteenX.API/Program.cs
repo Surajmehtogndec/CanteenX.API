@@ -17,6 +17,7 @@ using Microsoft.IdentityModel.Tokens;
 using System.Text;
 using CanteenX.API.Services.PaymentsServices;
 using CanteenX.API.Services.PaymentsServices.Interfaces;
+using CanteenX.API.Services.NotificationService;
 
 
 var builder = WebApplication.CreateBuilder(args);
@@ -170,6 +171,7 @@ builder.Services.AddScoped<ITokenService, TokenService>();
 builder.Services.AddScoped<IPaymentsServices, PaymentsServices>();
 builder.Services.AddScoped<IOrderService, OrderService>();
 builder.Services.AddHostedService<OrderStatusAutoUpdaterService>();
+builder.Services.AddScoped<INotificationService, NotificatioService>();
 // =====================================================
 // CONTROLLERS + SWAGGER
 // =====================================================

@@ -1,10 +1,13 @@
 ﻿using CanteenX.API.DTOs;
 using CanteenX.API.DTOs.Admin;
 using CanteenX.API.DTOs.Admin.Paginations;
+using CanteenX.API.DTOs.CanteenOwner;
 using CanteenX.API.Services.AdminServices;
 using CanteenX.API.Services.Auth;
+using CanteenX.API.Services.NotificationService;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using System.Security.Claims;
 namespace CanteenX.API.Controllers
 {
     [Route("api/admin")]
@@ -12,11 +15,13 @@ namespace CanteenX.API.Controllers
     public class AdminController : ControllerBase
     {
         private readonly IAdminServices _adminServices;
+        private readonly INotificationService _notificationService;
         private readonly IAuthService _authService;
 
-        public AdminController(IAdminServices adminServices, IAuthService authService)
+        public AdminController(IAdminServices adminServices, INotificationService notificationService, IAuthService authService)
         {
             _adminServices = adminServices;
+            _notificationService = notificationService;
             _authService = authService;
         }
 
@@ -324,6 +329,58 @@ namespace CanteenX.API.Controllers
                 message = "Canteen deleted successfully."
             });
         }
-    
+
+
+        [HttpGet("notifications")]
+        public async Task<IActionResult> GetAdminNotifications([FromQuery] int? canteenId = null, CancellationToken ct = default)
+        {
+            var data = await _notificationService.GetAdminNotificationsAsync(canteenId, ct);
+            return Ok(new { success = true, data });
+        }
+
+        [HttpPost("notifications/send")]
+        public async Task<IActionResult> AdminSendNotification([FromBody] AdminSendNotificationDto dto, CancellationToken ct = default)
+        {
+            var adminId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(adminId)) return Unauthorized();
+
+            var (success, message) = await _notificationService.SendAdminNotificationAsync(adminId, dto, ct);
+            if (!success) return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+        [HttpPost("notifications/{id:int}/reply")]
+        public async Task<IActionResult> AdminReply(int id, [FromBody] ReplyNotificationDto dto, CancellationToken ct = default)
+        {
+            var adminId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (string.IsNullOrWhiteSpace(adminId)) return Unauthorized();
+
+            var (success, message) = await _notificationService.ReplyByAdminAsync(adminId, id, dto.Message, ct);
+            if (!success) return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+        [HttpDelete("notifications/{id:int}")]
+        public async Task<IActionResult> AdminClear(int id, CancellationToken ct = default)
+        {
+            await _notificationService.ClearByAdminAsync(id, ct);
+            return Ok(new { success = true, message = "Thread cleared." });
+        }
+
+        [HttpGet("notifications/canteens")]
+        public async Task<IActionResult> GetAdminCanteensDropdown(CancellationToken ct = default)
+        {
+            var canteens = await _notificationService.GetCanteensDropdownAsync(ct);
+            return Ok(new { success = true, data = canteens });
+        }
+        [HttpPatch("notifications/{id:int}/read")]
+        public async Task<IActionResult> AdminMarkRead(int id, CancellationToken ct = default)
+        {
+            await _notificationService.MarkReadByAdminAsync(id, ct);
+            return Ok(new { success = true });
+        }
+
     }
 }
