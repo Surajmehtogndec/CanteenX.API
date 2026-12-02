@@ -86,6 +86,24 @@ namespace CanteenX.API.Services.AdminServices
             int? canteenId = null,
             CancellationToken cancellationToken = default);
 
+        // Transactions Ledger & CSV Export
+        Task<AdminTransactionsResponseDto> GetAdminTransactionsAsync(
+            string? fromDate = null,
+            string? toDate = null,
+            string? paymentStatus = null,
+            string? search = null,
+            CancellationToken cancellationToken = default);
+        Task<AdminOrderHistoryResponseDto> GetAdminOrderHistoryAsync(
+          int? canteenId = null,
+          string? stage = null,
+          string? fromDate = null,
+          string? toDate = null,
+          string? search = null,
+          CancellationToken cancellationToken = default);
+
+
+
+
     }
 }
               

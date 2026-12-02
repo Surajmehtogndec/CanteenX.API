@@ -98,7 +98,7 @@ namespace CanteenX.API.Services.Push
             {
                 title,
                 body,
-                url = $"/Orders/Track/{orderId}",
+                url = $"/Order/Details/{orderId}",
                 tag = $"order-{canteenOrderId}-{newStage}"
             });
 

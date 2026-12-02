@@ -78,7 +78,7 @@ namespace CanteenX.API.Services
                 {
                     var prev = tracking.CurrentStage;
                     tracking.CurrentStage = "Ready";
-                    tracking.PreparingAt ??= tracking.PlacedAt.Add(PreparingDelay);
+                    tracking.PreparingAt ??= tracking.PlacedAt;
                     tracking.ReadyAt = nowUtc;
                     tracking.UpdatedAt = nowUtc;
 
@@ -96,7 +96,7 @@ namespace CanteenX.API.Services
                 }
                 // 2. 2 min poore hone par -> Preparing
                 else if (tracking.CurrentStage == "Order Placed"
-                         && nowUtc >= tracking.PlacedAt.Add(PreparingDelay))
+                         && nowUtc >= tracking.PlacedAt)
                 {
                     tracking.CurrentStage = "Preparing";
                     tracking.PreparingAt = nowUtc;

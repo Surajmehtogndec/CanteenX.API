@@ -2,6 +2,7 @@
 using CanteenX.API.DTOs.CanteenOwner;
 using CanteenX.API.Model;
 using CanteenX.API.Services.Audit;
+using CanteenX.API.Services.Push;
 using CanteenX.API.Services.CanteenOwnerService.Interface;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -14,6 +15,8 @@ namespace CanteenX.API.Services.CanteenOwnerService
         private readonly IWebHostEnvironment _environment;
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly IAuditLogService _auditLog;
+        // Constructor mein inject karein:
+        private readonly IWebPushNotificationService _webPush;
 
         private const string RoleCanteenOwner = "CanteenOwner";
 
@@ -21,12 +24,14 @@ namespace CanteenX.API.Services.CanteenOwnerService
             CanteenxdbContext context,
             IWebHostEnvironment environment,
             UserManager<ApplicationUser> userManager,
-            IAuditLogService auditLog)
+            IAuditLogService auditLog,
+            IWebPushNotificationService webPush)
         {
             _context = context;
             _environment = environment;
             _userManager = userManager;
             _auditLog = auditLog;
+            _webPush = webPush;
         }
 
         private async Task<string> ResolveOwnerNameAsync(

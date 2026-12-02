@@ -579,5 +579,34 @@ namespace CanteenX.API.Controllers
             return File(pdfBytes, "application/pdf", fileName);
         }
 
+        [HttpGet("transactions")]
+        public async Task<IActionResult> GetAdminTransactions(
+          [FromQuery] string? fromDate = null,
+          [FromQuery] string? toDate = null,
+          [FromQuery] string? paymentStatus = null,
+          [FromQuery] string? search = null,
+          CancellationToken cancellationToken = default)
+        {
+            var data = await _adminServices.GetAdminTransactionsAsync(
+                fromDate, toDate, paymentStatus, search, cancellationToken);
+
+            return Ok(new { success = true, data });
+        }
+
+        [HttpGet("order-history")]
+        public async Task<IActionResult> GetAdminOrderHistory(
+          [FromQuery] int? canteenId = null,
+          [FromQuery] string? stage = null,
+          [FromQuery] string? fromDate = null,
+          [FromQuery] string? toDate = null,
+          [FromQuery] string? search = null,
+          CancellationToken cancellationToken = default)
+        {
+            var data = await _adminServices.GetAdminOrderHistoryAsync(
+                canteenId, stage, fromDate, toDate, search, cancellationToken);
+
+            return Ok(new { success = true, data });
+        }
+
     }
 }

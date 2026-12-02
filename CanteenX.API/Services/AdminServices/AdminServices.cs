@@ -1743,6 +1743,340 @@ namespace CanteenX.API.Services.AdminServices
             return (pdfBytes, fileName);
         }
 
+        // ==================== ADMIN TRANSACTIONS LEDGER & CSV EXPORT ====================
+
+        public async Task<AdminTransactionsResponseDto> GetAdminTransactionsAsync(
+            string? fromDate = null,
+            string? toDate = null,
+            string? paymentStatus = null,
+            string? search = null,
+            CancellationToken cancellationToken = default)
+        {
+            static decimal ParseMoney(string? raw) =>
+                !string.IsNullOrWhiteSpace(raw) && decimal.TryParse(
+                    raw,
+                    System.Globalization.NumberStyles.Any,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var val) ? val : 0m;
+
+            var nowIst = DateTime.UtcNow.AddMinutes(330);
+            var defaultFromIst = new DateTime(nowIst.Year, nowIst.Month, 1);
+            var defaultToIst = nowIst.Date;
+
+            DateTime parsedFromIst = DateTime.TryParseExact(fromDate?.Trim(), "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var f) ? f.Date : defaultFromIst;
+
+            DateTime parsedToIst = DateTime.TryParseExact(toDate?.Trim(), "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var t) ? t.Date : defaultToIst;
+
+            if (parsedToIst < parsedFromIst)
+                parsedToIst = parsedFromIst;
+
+            var fromUtc = parsedFromIst.AddMinutes(-330);
+            var toUtcExclusive = parsedToIst.AddDays(1).AddMinutes(-330);
+
+            var query = _context.Orders
+                .AsNoTracking()
+                .Include(o => o.User)
+                .Include(o => o.CanteenOrders)
+                    .ThenInclude(co => co.Canteen)
+                .Where(o => o.IsActive && o.CreatedAt >= fromUtc && o.CreatedAt < toUtcExclusive)
+                .AsQueryable();
+
+            if (!string.IsNullOrWhiteSpace(paymentStatus) && !paymentStatus.Equals("All", StringComparison.OrdinalIgnoreCase))
+            {
+                if (paymentStatus.Equals("Paid", StringComparison.OrdinalIgnoreCase))
+                    query = query.Where(o => o.PaymentStatus == "Paid");
+                else if (paymentStatus.Equals("Pending", StringComparison.OrdinalIgnoreCase))
+                    query = query.Where(o => o.PaymentStatus == "Pending" || o.PaymentStatus == "Unpaid");
+                else if (paymentStatus.Equals("Failed", StringComparison.OrdinalIgnoreCase))
+                    query = query.Where(o => o.PaymentStatus == "Failed" || o.PaymentStatus == "Cancelled" || o.PaymentStatus == "Refunded");
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var term = search.Trim();
+                var cleanIdText = term.Replace("TXN-", "", StringComparison.OrdinalIgnoreCase).TrimStart('#');
+                bool isOrderId = int.TryParse(cleanIdText, out int parsedOrderId);
+
+                query = query.Where(o =>
+                    (isOrderId && o.OrderId == parsedOrderId) ||
+                    (o.User != null && (o.User.FullName.Contains(term) || o.User.Email!.Contains(term))) ||
+                    o.CanteenOrders.Any(co => co.Canteen != null && co.Canteen.CanteenName.Contains(term)));
+            }
+
+            var rawOrders = await query
+        .OrderByDescending(o => o.OrderId)
+        .Select(o => new
+        {
+            o.OrderId,
+            o.TotalAmount,
+            o.PaymentStatus,
+            o.CreatedAt,
+            StudentName = o.User != null ? o.User.FullName : "Student",
+            StudentEmail = o.User != null ? o.User.Email : string.Empty,
+            SubOrders = o.CanteenOrders
+                .Select(co => new
+                {
+                    CanteenName = co.Canteen != null ? co.Canteen.CanteenName : null,
+                    co.OrderStatus
+                })
+                .ToList()
+        })
+        .ToListAsync(cancellationToken);
+
+            var rows = rawOrders.Select(o =>
+            {
+                var istTime = DateTime.SpecifyKind(o.CreatedAt, DateTimeKind.Utc).AddMinutes(330);
+
+                var distinctCanteens = o.SubOrders
+                    .Where(s => !string.IsNullOrWhiteSpace(s.CanteenName))
+                    .Select(s => s.CanteenName!)
+                    .Distinct()
+                    .ToList();
+
+                var distinctStatuses = o.SubOrders
+                    .Where(s => !string.IsNullOrWhiteSpace(s.OrderStatus))
+                    .Select(s => s.OrderStatus)
+                    .Distinct()
+                    .ToList();
+
+                var orderSummary = distinctStatuses.Count == 1
+                    ? distinctStatuses[0]
+                    : (distinctStatuses.Count > 1 ? string.Join(" / ", distinctStatuses) : "Placed");
+
+                return new AdminTransactionRowDto
+                {
+                    OrderId = o.OrderId,
+                    TransactionRef = $"TXN-{istTime:yyyyMMdd}-{o.OrderId:D5}",
+                    StudentName = o.StudentName,
+                    StudentEmail = o.StudentEmail,
+                    CanteenNames = distinctCanteens.Any() ? string.Join(", ", distinctCanteens) : "Campus Canteen",
+                    SubOrdersCount = o.SubOrders.Count,
+                    Amount = ParseMoney(o.TotalAmount),
+                    PaymentStatus = string.IsNullOrWhiteSpace(o.PaymentStatus) ? "Pending" : o.PaymentStatus,
+                    OrderSummaryStatus = orderSummary,
+                    CreatedAtUtc = o.CreatedAt,
+                    CreatedAtIst = istTime.ToString("dd MMM yyyy, hh:mm tt")
+                };
+            }).ToList();
+            var paidRows = rows.Where(r => r.PaymentStatus.Equals("Paid", StringComparison.OrdinalIgnoreCase)).ToList();
+            var pendingRows = rows.Where(r =>
+                r.PaymentStatus.Equals("Pending", StringComparison.OrdinalIgnoreCase) ||
+                r.PaymentStatus.Equals("Unpaid", StringComparison.OrdinalIgnoreCase)).ToList();
+            var failedRows = rows.Where(r =>
+                r.PaymentStatus.Equals("Failed", StringComparison.OrdinalIgnoreCase) ||
+                r.PaymentStatus.Equals("Cancelled", StringComparison.OrdinalIgnoreCase) ||
+                r.PaymentStatus.Equals("Refunded", StringComparison.OrdinalIgnoreCase)).ToList();
+
+            return new AdminTransactionsResponseDto
+            {
+                FromDate = parsedFromIst.ToString("yyyy-MM-dd"),
+                ToDate = parsedToIst.ToString("yyyy-MM-dd"),
+                TotalTransactions = rows.Count,
+                PaidCount = paidRows.Count,
+                PendingCount = pendingRows.Count,
+                FailedOrCancelledCount = failedRows.Count,
+                TotalCollectedAmount = paidRows.Sum(r => r.Amount),
+                TotalPendingAmount = pendingRows.Sum(r => r.Amount),
+                Transactions = rows
+            };
+        }
+
+
+        public async Task<AdminOrderHistoryResponseDto> GetAdminOrderHistoryAsync(
+    int? canteenId = null,
+    string? stage = null,
+    string? fromDate = null,
+    string? toDate = null,
+    string? search = null,
+    CancellationToken cancellationToken = default)
+        {
+            static decimal ParseMoney(string? raw) =>
+                !string.IsNullOrWhiteSpace(raw) && decimal.TryParse(
+                    raw,
+                    System.Globalization.NumberStyles.Any,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var val) ? val : 0m;
+
+            var canteensList = await _context.Canteens
+                .AsNoTracking()
+                .OrderBy(c => c.CanteenName)
+                .Select(c => new AdminCanteenFilterOptionDto
+                {
+                    CanteenId = c.CanteenId,
+                    CanteenName = c.CanteenName
+                })
+                .ToListAsync(cancellationToken);
+
+            var query = _context.CanteenOrders
+                .AsNoTracking()
+                .Where(co => co.Order.IsActive)
+                .AsQueryable();
+
+            if (canteenId.HasValue && canteenId.Value > 0)
+            {
+                query = query.Where(co => co.CanteenId == canteenId.Value);
+            }
+
+            string appliedFrom = string.Empty;
+            string appliedTo = string.Empty;
+
+            if (DateTime.TryParseExact(fromDate?.Trim(), "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var parsedFromIst))
+            {
+                var fromUtc = parsedFromIst.Date.AddMinutes(-330);
+                query = query.Where(co => co.CreatedAt >= fromUtc);
+                appliedFrom = parsedFromIst.ToString("yyyy-MM-dd");
+            }
+
+            if (DateTime.TryParseExact(toDate?.Trim(), "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var parsedToIst))
+            {
+                var toUtcExclusive = parsedToIst.Date.AddDays(1).AddMinutes(-330);
+                query = query.Where(co => co.CreatedAt < toUtcExclusive);
+                appliedTo = parsedToIst.ToString("yyyy-MM-dd");
+            }
+
+            if (!string.IsNullOrWhiteSpace(stage) && !stage.Equals("All", StringComparison.OrdinalIgnoreCase))
+            {
+                var targetStage = stage.Trim();
+                query = query.Where(co =>
+                    (co.OrderTracking != null && co.OrderTracking.CurrentStage == targetStage) ||
+                    (co.OrderTracking == null && co.OrderStatus == targetStage));
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var term = search.Trim();
+                var numericText = term.TrimStart('#');
+                bool isNumeric = int.TryParse(numericText, out int parsedId);
+
+                query = query.Where(co =>
+                    (isNumeric && (co.OrderId == parsedId || co.CanteenOrderId == parsedId)) ||
+                    (co.Canteen != null && co.Canteen.CanteenName.Contains(term)) ||
+                    (co.Order.User != null && (
+                        co.Order.User.FullName.Contains(term) ||
+                        co.Order.User.Email!.Contains(term))) ||
+                    (co.OrderTracking != null && co.OrderTracking.PickupToken != null &&
+                        co.OrderTracking.PickupToken.Contains(term)) ||
+                    co.OrderItems.Any(oi => oi.ItemName.Contains(term)));
+            }
+
+            var rawRows = await query
+                .OrderByDescending(co => co.CanteenOrderId)
+                .Select(co => new
+                {
+                    co.CanteenOrderId,
+                    co.OrderId,
+                    co.CanteenId,
+                    CanteenName = co.Canteen != null ? co.Canteen.CanteenName : "Campus Canteen",
+                    co.Subtotal,
+                    co.CreatedAt,
+                    co.OrderStatus,
+                    PaymentStatus = co.Order.PaymentStatus,
+                    StudentName = co.Order.User != null ? co.Order.User.FullName : "Student",
+                    StudentEmail = co.Order.User != null ? co.Order.User.Email : string.Empty,
+                    TrackingStage = co.OrderTracking != null ? co.OrderTracking.CurrentStage : null,
+                    PickupToken = co.OrderTracking != null ? co.OrderTracking.PickupToken : null,
+                    PlacedAt = co.OrderTracking != null ? (DateTime?)co.OrderTracking.PlacedAt : null,
+                    EstimatedReadyAt = co.OrderTracking != null ? (DateTime?)co.OrderTracking.EstimatedReadyAt : null,
+                    Items = co.OrderItems.Select(oi => new
+                    {
+                        oi.MenuItemId,
+                        oi.ItemName,
+                        oi.Quantity,
+                        oi.UnitPrice,
+                        oi.SubTotal
+                    }).ToList()
+                })
+                .ToListAsync(cancellationToken);
+
+            var orders = rawRows.Select(r =>
+            {
+                var lineItems = r.Items.Select(i => new AdminOrderItemDetailDto
+                {
+                    MenuItemId = i.MenuItemId,
+                    ItemName = i.ItemName,
+                    Quantity = i.Quantity,
+                    UnitPrice = ParseMoney(i.UnitPrice),
+                    SubTotal = ParseMoney(i.SubTotal)
+                }).ToList();
+
+                var placedUtc = r.PlacedAt ?? r.CreatedAt;
+                var placedIst = DateTime.SpecifyKind(placedUtc, DateTimeKind.Utc).AddMinutes(330);
+                string? estReadyIst = r.EstimatedReadyAt.HasValue
+                    ? DateTime.SpecifyKind(r.EstimatedReadyAt.Value, DateTimeKind.Utc).AddMinutes(330).ToString("hh:mm tt")
+                    : null;
+
+                var currentStage = !string.IsNullOrWhiteSpace(r.TrackingStage)
+                    ? r.TrackingStage
+                    : (string.IsNullOrWhiteSpace(r.OrderStatus) ? "Order Placed" : r.OrderStatus);
+
+                return new AdminOrderHistoryRowDto
+                {
+                    CanteenOrderId = r.CanteenOrderId,
+                    OrderId = r.OrderId,
+                    CanteenId = r.CanteenId,
+                    CanteenName = r.CanteenName,
+                    StudentName = string.IsNullOrWhiteSpace(r.StudentName) ? "Student" : r.StudentName,
+                    StudentEmail = r.StudentEmail,
+                    ItemsSummary = lineItems.Any()
+                        ? string.Join(", ", lineItems.Select(i => $"{i.ItemName} x{i.Quantity}"))
+                        : "No items",
+                    TotalQuantity = lineItems.Sum(i => i.Quantity),
+                    SubTotal = ParseMoney(r.Subtotal),
+                    PaymentStatus = string.IsNullOrWhiteSpace(r.PaymentStatus) ? "Pending" : r.PaymentStatus,
+                    CurrentStage = currentStage,
+                    PickupToken = r.PickupToken,
+                    PlacedAtUtc = placedUtc,
+                    PlacedAtIst = placedIst.ToString("dd MMM yyyy, hh:mm tt"),
+                    EstimatedReadyAtIst = estReadyIst,
+                    Items = lineItems
+                };
+            }).ToList();
+
+            int activeInProgress = orders.Count(o =>
+                o.PaymentStatus.Equals("Paid", StringComparison.OrdinalIgnoreCase) &&
+                (o.CurrentStage.Equals("Order Placed", StringComparison.OrdinalIgnoreCase) ||
+                 o.CurrentStage.Equals("Preparing", StringComparison.OrdinalIgnoreCase) ||
+                 o.CurrentStage.Equals("Confirmed", StringComparison.OrdinalIgnoreCase)));
+
+            int readyCount = orders.Count(o =>
+                o.CurrentStage.Equals("Ready", StringComparison.OrdinalIgnoreCase));
+
+            int pickedUpCount = orders.Count(o =>
+                o.CurrentStage.Equals("Picked Up", StringComparison.OrdinalIgnoreCase) ||
+                o.CurrentStage.Equals("Completed", StringComparison.OrdinalIgnoreCase));
+
+            int cancelledOrUnpaid = orders.Count(o =>
+                o.CurrentStage.Equals("Cancelled", StringComparison.OrdinalIgnoreCase) ||
+                !o.PaymentStatus.Equals("Paid", StringComparison.OrdinalIgnoreCase));
+
+            decimal totalPaidVal = orders
+                .Where(o => o.PaymentStatus.Equals("Paid", StringComparison.OrdinalIgnoreCase))
+                .Sum(o => o.SubTotal);
+
+            return new AdminOrderHistoryResponseDto
+            {
+                FromDate = appliedFrom,
+                ToDate = appliedTo,
+                TotalOrders = orders.Count,
+                ActiveInProgressCount = activeInProgress,
+                ReadyForPickupCount = readyCount,
+                PickedUpCount = pickedUpCount,
+                CancelledOrUnpaidCount = cancelledOrUnpaid,
+                TotalPaidOrderValue = totalPaidVal,
+                Canteens = canteensList,
+                Orders = orders
+            };
+        }
+
+
 
 
     }
