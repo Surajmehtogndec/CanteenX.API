@@ -1,23 +1,58 @@
 ﻿using CanteenX.API.Data;
 using CanteenX.API.DTOs.Orders;
 using CanteenX.API.Model;
+using CanteenX.API.Services.Audit;
 using CanteenX.API.Services.Order;
+using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using System.Globalization;
+using System.Security.Claims;
 
 namespace CanteenX.API.Services
 {
     public class OrderService : IOrderService
     {
         private readonly CanteenxdbContext _context;
+        private readonly IAuditLogService _auditLog;
+        private readonly IHttpContextAccessor _httpContextAccessor;
 
-        public OrderService(CanteenxdbContext context)
+        public OrderService(
+            CanteenxdbContext context,
+            IAuditLogService auditLog,
+            IHttpContextAccessor httpContextAccessor)
         {
             _context = context;
+            _auditLog = auditLog;
+            _httpContextAccessor = httpContextAccessor;
+        }
+
+        // Zero-DB-call helper: JWT Claims se direct user details nikalta hai (0 ms)
+        private (string ActorId, string ActorName, string ActorRole) GetCurrentActor(
+            string fallbackId = "system",
+            string fallbackName = "User",
+            string fallbackRole = "Student")
+        {
+            var httpUser = _httpContextAccessor.HttpContext?.User;
+            if (httpUser?.Identity?.IsAuthenticated == true)
+            {
+                var id = httpUser.FindFirstValue(ClaimTypes.NameIdentifier) ?? fallbackId;
+                var name = httpUser.Identity?.Name
+                           ?? httpUser.FindFirstValue(ClaimTypes.Email)
+                           ?? fallbackName;
+                var role = httpUser.FindFirstValue(ClaimTypes.Role) ?? fallbackRole;
+
+                var normalizedRole = string.Equals(role, "CanteenStaff", StringComparison.OrdinalIgnoreCase)
+                    ? "CanteenOwner"
+                    : role;
+
+                return (id, name, normalizedRole);
+            }
+
+            return (fallbackId, fallbackName, fallbackRole);
         }
 
         // ==========================================
-        // 1. CREATE ORDER
+        // 1. CREATE ORDER (OPTIMIZED SINGLE ROUND-TRIP)
         // ==========================================
         public async Task<OrderResponseDto> CreateOrderAsync(
             string userId,
@@ -26,21 +61,6 @@ namespace CanteenX.API.Services
         {
             if (string.IsNullOrWhiteSpace(userId))
                 throw new ArgumentException("Invalid user.");
-
-            // Platform Maintenance Mode Check
-            var platformSettings = await _context.SystemSettings
-                .AsNoTracking()
-                .OrderBy(s => s.SettingId)
-                .FirstOrDefaultAsync(cancellationToken);
-
-            if (platformSettings != null && platformSettings.IsMaintenanceMode)
-            {
-                var maintenanceMsg = string.IsNullOrWhiteSpace(platformSettings.MaintenanceMessage)
-                    ? "CanteenX is currently under scheduled maintenance. Ordering will resume shortly."
-                    : platformSettings.MaintenanceMessage;
-
-                throw new InvalidOperationException(maintenanceMsg);
-            }
 
             if (request == null || request.Items == null || !request.Items.Any())
                 throw new ArgumentException("Your cart is empty.");
@@ -65,136 +85,131 @@ namespace CanteenX.API.Services
                 throw new ArgumentException("Invalid cart item or quantity.");
             }
 
-            await using var transaction =
-                await _context.Database.BeginTransactionAsync(cancellationToken);
+            // Platform Maintenance Mode Check (Before opening DB transaction)
+            bool isMaintenance = await _context.SystemSettings
+                .AsNoTracking()
+                .OrderBy(s => s.SettingId)
+                .Select(s => s.IsMaintenanceMode)
+                .FirstOrDefaultAsync(cancellationToken);
 
-            try
+            if (isMaintenance)
             {
-                var menuItemIds = requestedItems
-                    .Select(x => x.MenuItemId)
-                    .ToList();
+                var maintenanceMsg = await _context.SystemSettings
+                    .AsNoTracking()
+                    .OrderBy(s => s.SettingId)
+                    .Select(s => s.MaintenanceMessage)
+                    .FirstOrDefaultAsync(cancellationToken);
 
-                // Fetch actual menu items and canteen details from database
-                var menuItems = await _context.MenuItems
-                    .Include(x => x.Canteen)
-                    .Where(x => menuItemIds.Contains(x.MenuItemId))
-                    .ToListAsync(cancellationToken);
+                throw new InvalidOperationException(
+                    string.IsNullOrWhiteSpace(maintenanceMsg)
+                        ? "CanteenX is currently under scheduled maintenance. Ordering will resume shortly."
+                        : maintenanceMsg);
+            }
 
-                if (menuItems.Count != requestedItems.Count)
-                    throw new InvalidOperationException(
-                        "One or more menu items were not found.");
+            var menuItemIds = requestedItems
+                .Select(x => x.MenuItemId)
+                .ToList();
 
-                var itemLookup = requestedItems.ToDictionary(
-                    x => x.MenuItemId,
-                    x => x.Quantity);
+            // Read-only fetch BEFORE transaction to avoid holding locks longer than needed
+            var menuItems = await _context.MenuItems
+                .AsNoTracking()
+                .Include(x => x.Canteen)
+                .Where(x => menuItemIds.Contains(x.MenuItemId))
+                .ToListAsync(cancellationToken);
 
-                // Validate availability and calculate prices from database
-                var orderLines = new List<(MenuItems Item, int Quantity, decimal UnitPrice, decimal Subtotal)>();
+            if (menuItems.Count != requestedItems.Count)
+                throw new InvalidOperationException("One or more menu items were not found.");
 
-                foreach (var item in menuItems)
+            var itemLookup = requestedItems.ToDictionary(
+                x => x.MenuItemId,
+                x => x.Quantity);
+
+            var orderLines = new List<(MenuItems Item, int Quantity, decimal UnitPrice, decimal Subtotal)>();
+
+            foreach (var item in menuItems)
+            {
+                if (item.IsAvailable != true)
+                    throw new InvalidOperationException($"{item.ItemName} is currently unavailable.");
+
+                if (item.Canteen == null || item.Canteen.IsActive != true)
+                    throw new InvalidOperationException($"The canteen for {item.ItemName} is not active.");
+
+                if (!decimal.TryParse(
+                    item.Price,
+                    NumberStyles.Number,
+                    CultureInfo.InvariantCulture,
+                    out decimal unitPrice) || unitPrice < 0)
                 {
-                    if (item.IsAvailable != true)
-                        throw new InvalidOperationException(
-                            $"{item.ItemName} is currently unavailable.");
-
-                    if (item.Canteen == null || item.Canteen.IsActive != true)
-                        throw new InvalidOperationException(
-                            $"The canteen for {item.ItemName} is not active.");
-
-                    if (!decimal.TryParse(
-                        item.Price,
-                        NumberStyles.Number,
-                        CultureInfo.InvariantCulture,
-                        out decimal unitPrice) || unitPrice < 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Invalid price configured for {item.ItemName}.");
-                    }
-
-                    int quantity = itemLookup[item.MenuItemId];
-
-                    decimal subtotal = decimal.Round(
-                        unitPrice * quantity, 2, MidpointRounding.AwayFromZero);
-
-                    orderLines.Add((item, quantity, unitPrice, subtotal));
+                    throw new InvalidOperationException($"Invalid price configured for {item.ItemName}.");
                 }
 
-                // Calculate grand total
-                decimal totalAmount = orderLines.Sum(x => x.Subtotal);
+                int quantity = itemLookup[item.MenuItemId];
+                decimal subtotal = decimal.Round(unitPrice * quantity, 2, MidpointRounding.AwayFromZero);
 
-                // Create parent Order
-                var order = new Model.Order
-                {
-                    UserId = userId,
-                    TotalAmount = totalAmount.ToString(
-                        "0.00", CultureInfo.InvariantCulture),
-                    OrderStatus = "Pending",
-                    PaymentStatus = "Pending",
-                    CreatedAt = DateTime.UtcNow
-                };
+                orderLines.Add((item, quantity, unitPrice, subtotal));
+            }
 
-                _context.Orders.Add(order);
-                await _context.SaveChangesAsync(cancellationToken);
+            decimal totalAmount = orderLines.Sum(x => x.Subtotal);
+            var nowUtc = DateTime.UtcNow;
 
-                // Group ordered items by CanteenId
-                var canteenGroups = orderLines.GroupBy(
-                    x => x.Item.CanteenId);
-
-                foreach (var group in canteenGroups)
-                {
-                    decimal canteenSubtotal = group.Sum(x => x.Subtotal);
-
-                    // Create one CanteenOrder per canteen
-                    var canteenOrder = new CanteenOrder
+            // Build complete object graph in memory (Order -> CanteenOrders -> OrderItems)
+            var order = new Model.Order
+            {
+                UserId = userId,
+                TotalAmount = totalAmount.ToString("0.00", CultureInfo.InvariantCulture),
+                OrderStatus = "Pending",
+                PaymentStatus = "Pending",
+                CreatedAt = nowUtc,
+                CanteenOrders = orderLines
+                    .GroupBy(x => x.Item.CanteenId)
+                    .Select(group => new CanteenOrder
                     {
-                        OrderId = order.OrderId,
                         CanteenId = group.Key,
                         OrderStatus = "Pending",
-                        Subtotal = canteenSubtotal.ToString(
-                            "0.00", CultureInfo.InvariantCulture),
-                        CreatedAt = DateTime.UtcNow
-                    };
-
-                    _context.CanteenOrders.Add(canteenOrder);
-                    await _context.SaveChangesAsync(cancellationToken);
-
-                    // Create individual OrderItems
-                    foreach (var line in group)
-                    {
-                        var orderItem = new OrderItems
+                        Subtotal = group.Sum(x => x.Subtotal).ToString("0.00", CultureInfo.InvariantCulture),
+                        CreatedAt = nowUtc,
+                        OrderItems = group.Select(line => new OrderItems
                         {
-                            CanteenOrderId = canteenOrder.CanteenOrderId,
                             MenuItemId = line.Item.MenuItemId,
                             ItemName = line.Item.ItemName,
-                            UnitPrice = line.UnitPrice.ToString(
-                                "0.00", CultureInfo.InvariantCulture),
+                            UnitPrice = line.UnitPrice.ToString("0.00", CultureInfo.InvariantCulture),
                             Quantity = line.Quantity,
                             SubTotal = line.Subtotal.ToString("0.00", CultureInfo.InvariantCulture)
-                        };
+                        }).ToList()
+                    }).ToList()
+            };
 
-                        _context.OrderItems.Add(orderItem);
-                    }
+            // Single atomic SaveChangesAsync call (EF Core auto-wraps in a single transaction)
+            _context.Orders.Add(order);
+            await _context.SaveChangesAsync(cancellationToken);
 
-                    await _context.SaveChangesAsync(cancellationToken);
-                }
+            // Non-blocking audit log (0 ms DB wait, zero extra SELECT queries)
+            var actor = GetCurrentActor(userId, "Student", "Student");
+            var canteenNames = string.Join(", ",
+                menuItems
+                    .Select(m => m.Canteen?.CanteenName)
+                    .Where(n => !string.IsNullOrWhiteSpace(n))
+                    .Distinct());
 
-                await transaction.CommitAsync(cancellationToken);
+            _ = _auditLog.LogAsync(
+                userId,
+                actor.ActorName,
+                "Student",
+                "OrderPlaced",
+                "Order",
+                order.OrderId.ToString(),
+                $"Placed Order #{order.OrderId} worth ₹{order.TotalAmount} ({orderLines.Sum(x => x.Quantity)} items: {canteenNames}).",
+                CancellationToken.None);
 
-                return new OrderResponseDto
-                {
-                    OrderId = order.OrderId,
-                    TotalAmount = order.TotalAmount,
-                    OrderStatus = order.OrderStatus,
-                    PaymentStatus = order.PaymentStatus,
-                    CreatedAt = order.CreatedAt,
-                    Message = "Order created successfully. Proceed to payment."
-                };
-            }
-            catch
+            return new OrderResponseDto
             {
-                await transaction.RollbackAsync(cancellationToken);
-                throw;
-            }
+                OrderId = order.OrderId,
+                TotalAmount = order.TotalAmount,
+                OrderStatus = order.OrderStatus,
+                PaymentStatus = order.PaymentStatus,
+                CreatedAt = order.CreatedAt,
+                Message = "Order created successfully. Proceed to payment."
+            };
         }
 
         // ==========================================
@@ -308,7 +323,6 @@ namespace CanteenX.API.Services
             if (order == null)
                 return false;
 
-            // Only unpaid and pending orders can be cancelled here
             if (order.OrderStatus != "Pending" ||
                 order.PaymentStatus != "Pending")
             {
@@ -325,6 +339,18 @@ namespace CanteenX.API.Services
             }
 
             await _context.SaveChangesAsync(cancellationToken);
+
+            var actor = GetCurrentActor(userId, "Student", "Student");
+            _ = _auditLog.LogAsync(
+                userId,
+                actor.ActorName,
+                "Student",
+                "OrderCancelled",
+                "Order",
+                orderId.ToString(),
+                $"Cancelled unpaid Order #{orderId} (₹{order.TotalAmount}).",
+                CancellationToken.None);
+
             return true;
         }
 
@@ -351,6 +377,18 @@ namespace CanteenX.API.Services
             order.UpdatedAt = DateTime.UtcNow;
 
             await _context.SaveChangesAsync(cancellationToken);
+
+            var actor = GetCurrentActor(userId, "Student", "Student");
+            _ = _auditLog.LogAsync(
+                userId,
+                actor.ActorName,
+                "Student",
+                "OrderDeleted",
+                "Order",
+                orderId.ToString(),
+                $"Removed Order #{orderId} from active order history.",
+                CancellationToken.None);
+
             return (true, "Order deleted successfully.");
         }
 
@@ -413,6 +451,18 @@ namespace CanteenX.API.Services
             tracking.UpdatedAt = nowUtc;
 
             await _context.SaveChangesAsync(cancellationToken);
+
+            var actor = GetCurrentActor("canteen-owner", "Canteen Owner", "CanteenOwner");
+            _ = _auditLog.LogAsync(
+                actor.ActorId,
+                actor.ActorName,
+                actor.ActorRole,
+                "PickupVerified",
+                "Order",
+                tracking.OrderId.ToString(),
+                $"Verified pickup QR '{cleanToken}' and marked Order #{tracking.OrderId} (Sub-Order #{tracking.CanteenOrderId}) as Picked Up.",
+                CancellationToken.None);
+
             return (true, $"Order #{tracking.OrderId} marked as Picked Up!", new VerifyPickupResponseDto
             {
                 OrderId = tracking.OrderId,

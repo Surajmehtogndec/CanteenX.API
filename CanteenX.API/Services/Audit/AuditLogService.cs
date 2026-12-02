@@ -5,10 +5,26 @@ namespace CanteenX.API.Services.Audit
     public class AuditLogService : IAuditLogService
     {
         private readonly AuditLogQueue _queue;
+        // Har restart par hamesha increasing ID generate hogi
+        private static long _lastTicks = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         public AuditLogService(AuditLogQueue queue)
         {
             _queue = queue;
+        }
+
+        private static int NextMonotonicId()
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long prev, next;
+            do
+            {
+                prev = Interlocked.Read(ref _lastTicks);
+                next = Math.Max(now, prev + 1);
+            } while (Interlocked.CompareExchange(ref _lastTicks, next, prev) != prev);
+
+            // Safe positive 32-bit int (wraps cleanly after ~24 days of continuous uptime)
+            return (int)(next % int.MaxValue);
         }
 
         public Task LogAsync(
@@ -27,6 +43,7 @@ namespace CanteenX.API.Services.Audit
 
             var log = new AdminAuditLog
             {
+                AuditLogId = NextMonotonicId(),
                 AdminUserId = string.IsNullOrWhiteSpace(userId) ? "system" : userId,
                 AdminName = string.IsNullOrWhiteSpace(userName) ? "Unknown User" : userName,
                 UserRole = normalizedRole,
@@ -37,7 +54,6 @@ namespace CanteenX.API.Services.Audit
                 CreatedAt = DateTime.UtcNow
             };
 
-            // Instant in-memory push (no DB wait on user request)
             _queue.Enqueue(log);
             return Task.CompletedTask;
         }

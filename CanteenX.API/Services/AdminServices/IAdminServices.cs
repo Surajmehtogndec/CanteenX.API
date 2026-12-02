@@ -55,6 +55,37 @@ namespace CanteenX.API.Services.AdminServices
             string? targetId,
             string details,
             CancellationToken cancellationToken = default);
+
+        // Phase 3: Global Menu Moderation
+        Task<GlobalMenuModerationResponseDto> GetGlobalMenuItemsAsync(
+            int? canteenId = null,
+            string? status = null,
+            string? search = null,
+            CancellationToken cancellationToken = default);
+
+        Task<(bool Success, string Message, bool IsAvailable)> ToggleGlobalMenuItemAsync(
+            int menuItemId,
+            ModerateMenuItemDto dto,
+            CancellationToken cancellationToken = default);
+
+        Task<(bool Success, string Message)> DeleteGlobalMenuItemAsync(
+            int menuItemId,
+            string? reason = null,
+            CancellationToken cancellationToken = default);
+
+        // Phase 3: Canteen Settlements & QuestPDF Payout Report
+        Task<CanteenSettlementsResponseDto> GetCanteenSettlementsAsync(
+            string? fromDate = null,
+            string? toDate = null,
+            int? canteenId = null,
+            CancellationToken cancellationToken = default);
+
+        Task<(byte[] PdfBytes, string FileName)> GenerateSettlementPdfAsync(
+            string? fromDate = null,
+            string? toDate = null,
+            int? canteenId = null,
+            CancellationToken cancellationToken = default);
+
     }
 }
               

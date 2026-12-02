@@ -19,6 +19,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using System.Text;
+using CanteenX.API.Services.Push;
 
 
 var builder = WebApplication.CreateBuilder(args);
@@ -175,6 +176,7 @@ builder.Services.AddHostedService<OrderStatusAutoUpdaterService>();
 builder.Services.AddScoped<INotificationService, NotificatioService>();
 builder.Services.AddScoped<IAuditLogService, AuditLogService>();
 builder.Services.AddSingleton<AuditLogQueue>();
+builder.Services.AddScoped<IWebPushNotificationService, WebPushNotificationService>();
 
 builder.Services.AddHostedService<AuditLogBackgroundWorker>();
 // =====================================================

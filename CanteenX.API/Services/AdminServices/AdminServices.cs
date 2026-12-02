@@ -10,6 +10,9 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using System.IO;
 using System.Security.Claims;
+using QuestPDF.Helpers;
+using QuestPDF.Fluent;
+using QuestPDF.Infrastructure;
 
 namespace CanteenX.API.Services.AdminServices
 {
@@ -1155,76 +1158,592 @@ namespace CanteenX.API.Services.AdminServices
 
             return (true, "Platform settings updated successfully.");
         }
-
         public async Task<List<AdminAuditLogDto>> GetAuditLogsAsync(
-            string? role = null,
-            string? actionType = null,
-            string? search = null,
-            string? fromDate = null,
-            string? toDate = null,
-            int limit = 200,
-            CancellationToken cancellationToken = default)
+    string? role = null,
+    string? actionType = null,
+    string? search = null,
+    string? fromDate = null,
+    string? toDate = null,
+    int limit = 200,
+    CancellationToken cancellationToken = default)
         {
             limit = Math.Clamp(limit, 10, 5000);
+            var logsDir = Path.Combine(_environment.ContentRootPath, "App_Data", "AuditLogs");
 
-            var query = _context.AdminAuditLogs.AsNoTracking().AsQueryable();
+            if (!Directory.Exists(logsDir))
+                return new List<AdminAuditLogDto>();
 
-            if (!string.IsNullOrWhiteSpace(role) && !role.Equals("All", StringComparison.OrdinalIgnoreCase))
+            DateTime? parsedFrom = DateTime.TryParseExact(fromDate?.Trim(), "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var f) ? f.Date : null;
+
+            DateTime? parsedTo = DateTime.TryParseExact(toDate?.Trim(), "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var t) ? t.Date : null;
+
+            var jsonOpts = new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+            var allLogs = new List<AdminAuditLogDto>();
+
+            // Latest date files ko pehle read karein
+            var files = Directory.GetFiles(logsDir, "audit-*.ndjson")
+                .OrderByDescending(path => path)
+                .ToList();
+
+            foreach (var file in files)
             {
-                if (role.Equals("CanteenOwner", StringComparison.OrdinalIgnoreCase))
-                    query = query.Where(a => a.UserRole == "CanteenOwner" || a.UserRole == "CanteenStaff");
-                else
-                    query = query.Where(a => a.UserRole == role);
+                var fileName = Path.GetFileNameWithoutExtension(file); // audit-2026-12-02
+                if (fileName.Length >= 16 &&
+                    DateTime.TryParseExact(fileName.Substring(6, 10), "yyyy-MM-dd",
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.None, out var fileDate))
+                {
+                    if (parsedFrom.HasValue && fileDate < parsedFrom.Value) continue;
+                    if (parsedTo.HasValue && fileDate > parsedTo.Value) continue;
+                }
+
+                // FileShare.ReadWrite se live write ke dauran bhi zero lock error aayega
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var sr = new StreamReader(fs);
+
+                string? line;
+                while ((line = await sr.ReadLineAsync(cancellationToken)) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    var item = System.Text.Json.JsonSerializer.Deserialize<AdminAuditLogDto>(line, jsonOpts);
+                    if (item == null) continue;
+
+                    // Role filter
+                    if (!string.IsNullOrWhiteSpace(role) && !role.Equals("All", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (role.Equals("CanteenOwner", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!item.UserRole.Equals("CanteenOwner", StringComparison.OrdinalIgnoreCase) &&
+                                !item.UserRole.Equals("CanteenStaff", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                        }
+                        else if (!item.UserRole.Equals(role, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
+
+                    // Action filter
+                    if (!string.IsNullOrWhiteSpace(actionType) &&
+                        !actionType.Equals("All", StringComparison.OrdinalIgnoreCase) &&
+                        !item.ActionType.Equals(actionType, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    // Search filter
+                    if (!string.IsNullOrWhiteSpace(search))
+                    {
+                        var term = search.Trim();
+                        bool match =
+                            item.AdminName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                            item.UserRole.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                            item.ActionType.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                            item.EntityName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                            (item.TargetId != null && item.TargetId.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
+                            item.Details.Contains(term, StringComparison.OrdinalIgnoreCase);
+
+                        if (!match) continue;
+                    }
+
+                    allLogs.Add(item);
+                }
+
+                // Agar koi search/role filter nahi hai aur limit poori ho gayi toh baaki files padhne ki zaroorat nahi
+                if (string.IsNullOrWhiteSpace(search) &&
+                    (string.IsNullOrWhiteSpace(role) || role == "All") &&
+                    (string.IsNullOrWhiteSpace(actionType) || actionType == "All") &&
+                    allLogs.Count >= limit)
+                {
+                    break;
+                }
             }
 
-            if (!string.IsNullOrWhiteSpace(actionType) && !actionType.Equals("All", StringComparison.OrdinalIgnoreCase))
-                query = query.Where(a => a.ActionType == actionType);
+            return allLogs
+                .OrderByDescending(x => x.CreatedAt)
+                .Take(limit)
+                .ToList();
+        }
 
-            if (!string.IsNullOrWhiteSpace(fromDate) &&
-                DateTime.TryParseExact(fromDate.Trim(), "yyyy-MM-dd",
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    System.Globalization.DateTimeStyles.None, out var parsedFrom))
-            {
-                var fromUtc = parsedFrom.Date.AddMinutes(-330);
-                query = query.Where(a => a.CreatedAt >= fromUtc);
-            }
+        // ==================== PHASE 3: GLOBAL MENU MODERATION ====================
 
-            if (!string.IsNullOrWhiteSpace(toDate) &&
-                DateTime.TryParseExact(toDate.Trim(), "yyyy-MM-dd",
+        public async Task<GlobalMenuModerationResponseDto> GetGlobalMenuItemsAsync(
+            int? canteenId = null,
+            string? status = null,
+            string? search = null,
+            CancellationToken cancellationToken = default)
+        {
+            static decimal ParsePrice(string? val) =>
+                !string.IsNullOrWhiteSpace(val) && decimal.TryParse(
+                    val,
+                    System.Globalization.NumberStyles.Any,
                     System.Globalization.CultureInfo.InvariantCulture,
-                    System.Globalization.DateTimeStyles.None, out var parsedTo))
+                    out var p) ? p : 0m;
+
+            var canteens = await _context.Canteens
+                .AsNoTracking()
+                .OrderBy(c => c.CanteenName)
+                .Select(c => new CanteenDropdownDto
+                {
+                    CanteenId = c.CanteenId,
+                    CanteenName = c.CanteenName
+                })
+                .ToListAsync(cancellationToken);
+
+            var orderCountsByItem = await _context.OrderItems
+                .AsNoTracking()
+                .GroupBy(oi => oi.MenuItemId)
+                .Select(g => new { MenuItemId = g.Key, TotalQty = g.Sum(x => x.Quantity) })
+                .ToDictionaryAsync(x => x.MenuItemId, x => x.TotalQty, cancellationToken);
+
+            var query = _context.MenuItems
+                .AsNoTracking()
+                .Include(m => m.Canteen)
+                .AsQueryable();
+
+            if (canteenId.HasValue && canteenId.Value > 0)
+                query = query.Where(m => m.CanteenId == canteenId.Value);
+
+            if (!string.IsNullOrWhiteSpace(status) && !status.Equals("All", StringComparison.OrdinalIgnoreCase))
             {
-                var toUtcExclusive = parsedTo.Date.AddDays(1).AddMinutes(-330);
-                query = query.Where(a => a.CreatedAt < toUtcExclusive);
+                if (status.Equals("Available", StringComparison.OrdinalIgnoreCase))
+                    query = query.Where(m => m.IsAvailable == true);
+                else if (status.Equals("OutOfStock", StringComparison.OrdinalIgnoreCase))
+                    query = query.Where(m => m.IsAvailable != true);
             }
 
             if (!string.IsNullOrWhiteSpace(search))
             {
-                var term = search.Trim().ToLower();
-                query = query.Where(a =>
-                    a.AdminName.ToLower().Contains(term) ||
-                    a.UserRole.ToLower().Contains(term) ||
-                    a.ActionType.ToLower().Contains(term) ||
-                    a.EntityName.ToLower().Contains(term) ||
-                    (a.TargetId != null && a.TargetId.ToLower().Contains(term)) ||
-                    a.Details.ToLower().Contains(term));
+                var term = search.Trim();
+                var numericText = term.TrimStart('#');
+                bool isId = int.TryParse(numericText, out int parsedId);
+
+                query = query.Where(m =>
+                    (isId && m.MenuItemId == parsedId) ||
+                    m.ItemName.Contains(term) ||
+                    (m.Canteen != null && m.Canteen.CanteenName.Contains(term)));
             }
 
-            return await query
-                .OrderByDescending(a => a.CreatedAt)
-                .Take(limit)
-                .Select(a => new AdminAuditLogDto
+            var rows = await query
+                .OrderByDescending(m => m.MenuItemId)
+                .Select(m => new
                 {
-                    AuditLogId = a.AuditLogId,
-                    AdminName = a.AdminName,
-                    UserRole = a.UserRole,
-                    ActionType = a.ActionType,
-                    EntityName = a.EntityName,
-                    TargetId = a.TargetId,
-                    Details = a.Details,
-                    CreatedAt = a.CreatedAt
+                    m.MenuItemId,
+                    m.CanteenId,
+                    CanteenName = m.Canteen != null ? m.Canteen.CanteenName : "Unknown Canteen",
+                    CanteenIsActive = m.Canteen != null && m.Canteen.IsActive == true,
+                    m.ItemName,
+                    m.Price,
+                    m.ImageUrl,
+                    IsAvailable = m.IsAvailable == true
                 })
                 .ToListAsync(cancellationToken);
+
+            var items = rows.Select(m =>
+            {
+                orderCountsByItem.TryGetValue(m.MenuItemId, out var orderedQty);
+                return new GlobalMenuItemDto
+                {
+                    MenuItemId = m.MenuItemId,
+                    CanteenId = m.CanteenId,
+                    CanteenName = m.CanteenName,
+                    CanteenIsActive = m.CanteenIsActive,
+                    ItemName = m.ItemName,
+                    Price = m.Price,
+                    NumericPrice = ParsePrice(m.Price),
+                    ImageUrl = m.ImageUrl,
+                    IsAvailable = m.IsAvailable,
+                    TotalOrdersCount = orderedQty
+                };
+            }).ToList();
+
+            return new GlobalMenuModerationResponseDto
+            {
+                TotalItems = items.Count,
+                AvailableItems = items.Count(i => i.IsAvailable),
+                OutOfStockItems = items.Count(i => !i.IsAvailable),
+                Canteens = canteens,
+                Items = items
+            };
         }
+
+        public async Task<(bool Success, string Message, bool IsAvailable)> ToggleGlobalMenuItemAsync(
+            int menuItemId,
+            ModerateMenuItemDto dto,
+            CancellationToken cancellationToken = default)
+        {
+            var menuItem = await _context.MenuItems
+                .Include(m => m.Canteen)
+                .FirstOrDefaultAsync(m => m.MenuItemId == menuItemId, cancellationToken);
+
+            if (menuItem == null)
+                return (false, "Menu item not found.", false);
+
+            menuItem.IsAvailable = dto.IsAvailable;
+            await _context.SaveChangesAsync(cancellationToken);
+
+            var (adminId, adminName) = GetCurrentAdmin();
+            var reasonNote = string.IsNullOrWhiteSpace(dto.Reason) ? string.Empty : $" | Reason: {dto.Reason.Trim()}";
+
+            _ = _auditLog.LogAsync(
+                adminId,
+                adminName,
+                RoleAdmin,
+                "MenuModeration",
+                "MenuItem",
+                menuItem.MenuItemId.ToString(),
+                $"Marked '{menuItem.ItemName}' ({menuItem.Canteen?.CanteenName}) as {(dto.IsAvailable ? "Available" : "Suspended / Out of Stock")}{reasonNote}.",
+                CancellationToken.None);
+
+            var msg = dto.IsAvailable
+                ? $"'{menuItem.ItemName}' is now Available on menu."
+                : $"'{menuItem.ItemName}' has been suspended (marked Out of Stock).";
+
+            return (true, msg, dto.IsAvailable);
+        }
+
+        public async Task<(bool Success, string Message)> DeleteGlobalMenuItemAsync(
+            int menuItemId,
+            string? reason = null,
+            CancellationToken cancellationToken = default)
+        {
+            var menuItem = await _context.MenuItems
+                .Include(m => m.Canteen)
+                .FirstOrDefaultAsync(m => m.MenuItemId == menuItemId, cancellationToken);
+
+            if (menuItem == null)
+                return (false, "Menu item not found.");
+
+            bool hasOrders = await _context.OrderItems
+                .AnyAsync(oi => oi.MenuItemId == menuItemId, cancellationToken);
+
+            if (hasOrders)
+                return (false, "This item has historical student orders and cannot be hard-deleted. Suspend (Out of Stock) it instead.");
+
+            var deletedName = menuItem.ItemName;
+            var canteenName = menuItem.Canteen?.CanteenName ?? "Canteen";
+            var imageUrl = menuItem.ImageUrl;
+
+            _context.MenuItems.Remove(menuItem);
+            await _context.SaveChangesAsync(cancellationToken);
+
+            if (!string.IsNullOrWhiteSpace(imageUrl) &&
+                imageUrl.StartsWith("/uploads/", StringComparison.OrdinalIgnoreCase))
+            {
+                var physicalPath = Path.Combine(_environment.WebRootPath, imageUrl.TrimStart('/').Replace('/', Path.DirectorySeparatorChar));
+                if (System.IO.File.Exists(physicalPath))
+                    System.IO.File.Delete(physicalPath);
+            }
+
+            var (adminId, adminName) = GetCurrentAdmin();
+            var reasonNote = string.IsNullOrWhiteSpace(reason) ? string.Empty : $" | Reason: {reason.Trim()}";
+
+            _ = _auditLog.LogAsync(
+                adminId,
+                adminName,
+                RoleAdmin,
+                "MenuModeration",
+                "MenuItem",
+                menuItemId.ToString(),
+                $"Permanently deleted menu item '{deletedName}' from '{canteenName}'{reasonNote}.",
+                CancellationToken.None);
+
+            return (true, $"'{deletedName}' removed permanently.");
+        }
+
+        // ==================== PHASE 3: CANTEEN SETTLEMENTS & QUESTPDF ====================
+
+        public async Task<CanteenSettlementsResponseDto> GetCanteenSettlementsAsync(
+            string? fromDate = null,
+            string? toDate = null,
+            int? canteenId = null,
+            CancellationToken cancellationToken = default)
+        {
+            static decimal ParseAmount(string? val) =>
+                !string.IsNullOrWhiteSpace(val) && decimal.TryParse(
+                    val,
+                    System.Globalization.NumberStyles.Any,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var amount) ? amount : 0m;
+
+            var nowIst = DateTime.UtcNow.AddMinutes(330);
+            var defaultFromIst = new DateTime(nowIst.Year, nowIst.Month, 1);
+            var defaultToIst = nowIst.Date;
+
+            DateTime parsedFromIst = DateTime.TryParseExact(fromDate?.Trim(), "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var f) ? f.Date : defaultFromIst;
+
+            DateTime parsedToIst = DateTime.TryParseExact(toDate?.Trim(), "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var t) ? t.Date : defaultToIst;
+
+            if (parsedToIst < parsedFromIst)
+                parsedToIst = parsedFromIst;
+
+            var fromUtc = parsedFromIst.AddMinutes(-330);
+            var toUtcExclusive = parsedToIst.AddDays(1).AddMinutes(-330);
+
+            var commissionPercent = await _context.SystemSettings
+                .AsNoTracking()
+                .OrderBy(s => s.SettingId)
+                .Select(s => s.PlatformCommissionPercent)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            var canteensQuery = _context.Canteens
+                .AsNoTracking()
+                .Include(c => c.User)
+                .AsQueryable();
+
+            if (canteenId.HasValue && canteenId.Value > 0)
+                canteensQuery = canteensQuery.Where(c => c.CanteenId == canteenId.Value);
+
+            var canteens = await canteensQuery
+                .OrderBy(c => c.CanteenName)
+                .Select(c => new
+                {
+                    c.CanteenId,
+                    c.CanteenName,
+                    c.Location,
+                    OwnerName = c.User != null ? c.User.FullName : "Canteen Owner",
+                    OwnerEmail = c.User != null ? c.User.Email : string.Empty
+                })
+                .ToListAsync(cancellationToken);
+
+            var paidOrdersQuery = _context.CanteenOrders
+                .AsNoTracking()
+                .Where(co => co.Order.IsActive
+                          && co.Order.PaymentStatus == "Paid"
+                          && co.OrderStatus != "Cancelled"
+                          && co.CreatedAt >= fromUtc
+                          && co.CreatedAt < toUtcExclusive);
+
+            if (canteenId.HasValue && canteenId.Value > 0)
+                paidOrdersQuery = paidOrdersQuery.Where(co => co.CanteenId == canteenId.Value);
+
+            var paidOrders = await paidOrdersQuery
+                .Select(co => new
+                {
+                    co.CanteenId,
+                    co.Subtotal,
+                    ItemsCount = co.OrderItems.Sum(i => i.Quantity)
+                })
+                .ToListAsync(cancellationToken);
+
+            var ordersByCanteen = paidOrders
+                .GroupBy(o => o.CanteenId)
+                .ToDictionary(g => g.Key, g => g.ToList());
+
+            var settlementRows = canteens.Select(c =>
+            {
+                ordersByCanteen.TryGetValue(c.CanteenId, out var cOrders);
+
+                decimal gross = cOrders?.Sum(x => ParseAmount(x.Subtotal)) ?? 0m;
+                decimal commission = decimal.Round((gross * commissionPercent) / 100m, 2, MidpointRounding.AwayFromZero);
+                decimal net = decimal.Round(gross - commission, 2, MidpointRounding.AwayFromZero);
+
+                return new CanteenSettlementRowDto
+                {
+                    CanteenId = c.CanteenId,
+                    CanteenName = c.CanteenName,
+                    Location = c.Location,
+                    OwnerName = c.OwnerName,
+                    OwnerEmail = c.OwnerEmail,
+                    PaidOrdersCount = cOrders?.Count ?? 0,
+                    ItemsSoldCount = cOrders?.Sum(x => x.ItemsCount) ?? 0,
+                    GrossRevenue = gross,
+                    CommissionPercent = commissionPercent,
+                    CommissionAmount = commission,
+                    NetPayable = net
+                };
+            })
+            .OrderByDescending(r => r.NetPayable)
+            .ThenBy(r => r.CanteenName)
+            .ToList();
+
+            return new CanteenSettlementsResponseDto
+            {
+                FromDate = parsedFromIst.ToString("yyyy-MM-dd"),
+                ToDate = parsedToIst.ToString("yyyy-MM-dd"),
+                PlatformCommissionPercent = commissionPercent,
+                TotalPaidOrders = settlementRows.Sum(r => r.PaidOrdersCount),
+                TotalGrossRevenue = settlementRows.Sum(r => r.GrossRevenue),
+                TotalPlatformCommission = settlementRows.Sum(r => r.CommissionAmount),
+                TotalNetPayable = settlementRows.Sum(r => r.NetPayable),
+                Canteens = settlementRows
+            };
+        }
+
+        public async Task<(byte[] PdfBytes, string FileName)> GenerateSettlementPdfAsync(
+            string? fromDate = null,
+            string? toDate = null,
+            int? canteenId = null,
+            CancellationToken cancellationToken = default)
+        {
+            var report = await GetCanteenSettlementsAsync(fromDate, toDate, canteenId, cancellationToken);
+            var nowIst = DateTime.UtcNow.AddMinutes(330);
+            var (adminId, adminName) = GetCurrentAdmin();
+
+            QuestPDF.Settings.License = LicenseType.Community;
+
+            var document = Document.Create(container =>
+            {
+                container.Page(page =>
+                {
+                    page.Size(PageSizes.A4);
+                    page.Margin(28);
+                    page.PageColor(Colors.White);
+                    page.DefaultTextStyle(x => x.FontSize(9.5f).FontColor("#1e293b"));
+
+                    // Header
+                    page.Header().Column(col =>
+                    {
+                        col.Item().Background("#0f172a").Padding(18).Row(row =>
+                        {
+                            row.RelativeItem().Column(left =>
+                            {
+                                left.Item().Text("CANTEENX CAMPUS DINING").FontSize(9).SemiBold().FontColor("#94a3b8");
+                                left.Item().PaddingTop(2).Text("Canteen Payout & Settlement Statement").FontSize(17).Bold().FontColor(Colors.White);
+                                left.Item().PaddingTop(3).Text($"Period: {report.FromDate} to {report.ToDate} (IST)").FontSize(9.5f).FontColor("#cbd5e1");
+                            });
+
+                            row.ConstantItem(165).AlignRight().Column(right =>
+                            {
+                                right.Item().AlignRight().Text("GENERATED ON").FontSize(8).SemiBold().FontColor("#94a3b8");
+                                right.Item().AlignRight().Text($"{nowIst:dd MMM yyyy, hh:mm tt}").FontSize(9.5f).Bold().FontColor(Colors.White);
+                                right.Item().PaddingTop(4).AlignRight().Text($"By: {adminName}").FontSize(8.5f).FontColor("#cbd5e1");
+                            });
+                        });
+
+                        col.Item().Height(14);
+                    });
+
+                    // Content
+                    page.Content().Column(col =>
+                    {
+                        // KPI Summary Row
+                        col.Item().Row(row =>
+                        {
+                            void KpiCard(string label, string value, string accentHex)
+                            {
+                                row.RelativeItem().Border(1).BorderColor("#e2e8f0").Background("#f8fafc").Padding(10).Column(c =>
+                                {
+                                    c.Item().Text(label.ToUpperInvariant()).FontSize(7.5f).SemiBold().FontColor("#64748b");
+                                    c.Item().PaddingTop(3).Text(value).FontSize(13).Bold().FontColor(accentHex);
+                                });
+                            }
+
+                            KpiCard("Paid Orders", report.TotalPaidOrders.ToString("N0"), "#0f172a");
+                            row.ConstantItem(8);
+                            KpiCard("Gross Sales", $"Rs. {report.TotalGrossRevenue:N2}", "#2563eb");
+                            row.ConstantItem(8);
+                            KpiCard($"Platform Fee ({report.PlatformCommissionPercent:0.##}%)", $"Rs. {report.TotalPlatformCommission:N2}", "#d97706");
+                            row.ConstantItem(8);
+                            KpiCard("Net Payout Due", $"Rs. {report.TotalNetPayable:N2}", "#16a34a");
+                        });
+
+                        col.Item().PaddingTop(16).PaddingBottom(6).Text("CANTEEN-WISE PAYOUT BREAKDOWN").FontSize(9).Bold().FontColor("#475569");
+
+                        // Settlement Table
+                        col.Item().Table(table =>
+                        {
+                            table.ColumnsDefinition(columns =>
+                            {
+                                columns.ConstantColumn(28);   // #
+                                columns.RelativeColumn(2.4f); // Canteen & Owner
+                                columns.RelativeColumn(1f);   // Orders
+                                columns.RelativeColumn(1.4f); // Gross
+                                columns.RelativeColumn(1.3f); // Fee
+                                columns.RelativeColumn(1.5f); // Net Payable
+                            });
+
+                            table.Header(header =>
+                            {
+                                IContainer HeaderCell(IContainer c) =>
+                                    c.Background("#f1f5f9").BorderBottom(1).BorderColor("#cbd5e1").PaddingVertical(7).PaddingHorizontal(6);
+
+                                header.Cell().Element(HeaderCell).Text("#").Bold().FontSize(8.5f);
+                                header.Cell().Element(HeaderCell).Text("Canteen / Owner").Bold().FontSize(8.5f);
+                                header.Cell().Element(HeaderCell).AlignRight().Text("Paid Orders").Bold().FontSize(8.5f);
+                                header.Cell().Element(HeaderCell).AlignRight().Text("Gross Revenue").Bold().FontSize(8.5f);
+                                header.Cell().Element(HeaderCell).AlignRight().Text("Commission").Bold().FontSize(8.5f);
+                                header.Cell().Element(HeaderCell).AlignRight().Text("Net Payable").Bold().FontSize(8.5f);
+                            });
+
+                            int idx = 1;
+                            foreach (var row in report.Canteens)
+                            {
+                                var bg = idx % 2 == 0 ? "#f8fafc" : "#ffffff";
+                                IContainer DataCell(IContainer c) =>
+                                    c.Background(bg).BorderBottom(1).BorderColor("#f1f5f9").PaddingVertical(7).PaddingHorizontal(6);
+
+                                table.Cell().Element(DataCell).Text(idx.ToString()).FontColor("#64748b");
+                                table.Cell().Element(DataCell).Column(c =>
+                                {
+                                    c.Item().Text(row.CanteenName).Bold().FontColor("#0f172a");
+                                    c.Item().Text($"{row.OwnerName} • {row.Location ?? "Campus"}").FontSize(8).FontColor("#64748b");
+                                });
+                                table.Cell().Element(DataCell).AlignRight().Text($"{row.PaidOrdersCount} ({row.ItemsSoldCount} items)");
+                                table.Cell().Element(DataCell).AlignRight().Text($"Rs. {row.GrossRevenue:N2}");
+                                table.Cell().Element(DataCell).AlignRight().Text($"- Rs. {row.CommissionAmount:N2}").FontColor("#b45309");
+                                table.Cell().Element(DataCell).AlignRight().Text($"Rs. {row.NetPayable:N2}").Bold().FontColor("#15803d");
+
+                                idx++;
+                            }
+
+                            // Totals Footer Row
+                            IContainer TotalCell(IContainer c) =>
+                                c.Background("#0f172a").PaddingVertical(8).PaddingHorizontal(6);
+
+                            table.Cell().Element(TotalCell).Text("");
+                            table.Cell().Element(TotalCell).Text("TOTAL SETTLEMENT").Bold().FontColor(Colors.White);
+                            table.Cell().Element(TotalCell).AlignRight().Text(report.TotalPaidOrders.ToString()).Bold().FontColor(Colors.White);
+                            table.Cell().Element(TotalCell).AlignRight().Text($"Rs. {report.TotalGrossRevenue:N2}").Bold().FontColor(Colors.White);
+                            table.Cell().Element(TotalCell).AlignRight().Text($"Rs. {report.TotalPlatformCommission:N2}").Bold().FontColor("#fbbf24");
+                            table.Cell().Element(TotalCell).AlignRight().Text($"Rs. {report.TotalNetPayable:N2}").Bold().FontColor("#4ade80");
+                        });
+
+                        col.Item().PaddingTop(14).Background("#f8fafc").Border(1).BorderColor("#e2e8f0").Padding(10).Text(
+                            "Note: Only confirmed orders with PaymentStatus = 'Paid' and non-cancelled status within the selected IST date window are included in this payout calculation.")
+                            .FontSize(8.2f).FontColor("#64748b");
+                    });
+
+                    // Footer
+                    page.Footer().AlignCenter().Text(x =>
+                    {
+                        x.Span("CanteenX Automated Financial Governance Report • Page ").FontSize(8).FontColor("#94a3b8");
+                        x.CurrentPageNumber().FontSize(8).FontColor("#64748b");
+                        x.Span(" of ").FontSize(8).FontColor("#94a3b8");
+                        x.TotalPages().FontSize(8).FontColor("#64748b");
+                    });
+                });
+            });
+
+            var pdfBytes = document.GeneratePdf();
+            var scopeLabel = canteenId.HasValue && canteenId.Value > 0
+                ? $"Canteen_{canteenId.Value}"
+                : "AllCanteens";
+            var fileName = $"CanteenX_Settlement_{scopeLabel}_{report.FromDate}_to_{report.ToDate}.pdf";
+
+            _ = _auditLog.LogAsync(
+                adminId,
+                adminName,
+                RoleAdmin,
+                "ExportSettlementPdf",
+                "Settlement",
+                scopeLabel,
+                $"Exported PDF settlement report ({report.FromDate} to {report.ToDate}), Net Payout: Rs. {report.TotalNetPayable:N2}.",
+                CancellationToken.None);
+
+            return (pdfBytes, fileName);
+        }
+
+
+
     }
 }

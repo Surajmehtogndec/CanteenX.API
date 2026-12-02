@@ -513,6 +513,71 @@ namespace CanteenX.API.Controllers
 
             return Ok(new { success = true, data });
         }
+        // ==================== GLOBAL MENU MODERATION ====================
+        [HttpGet("menu-moderation")]
+       
+        public async Task<IActionResult> GetGlobalMenuModeration(
+            [FromQuery] int? canteenId = null,
+            [FromQuery] string? status = null,
+            [FromQuery] string? search = null,
+            CancellationToken cancellationToken = default)
+        {
+            var data = await _adminServices.GetGlobalMenuItemsAsync(canteenId, status, search, cancellationToken);
+            return Ok(new { success = true, data });
+        }
+
+        [HttpPatch("menu-moderation/{menuItemId:int}/status")]
+       
+        public async Task<IActionResult> ToggleGlobalMenuItem(
+            int menuItemId,
+            [FromBody] ModerateMenuItemDto dto,
+            CancellationToken cancellationToken = default)
+        {
+            var (success, message, isAvailable) = await _adminServices.ToggleGlobalMenuItemAsync(menuItemId, dto, cancellationToken);
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message, isAvailable });
+        }
+
+        [HttpDelete("menu-moderation/{menuItemId:int}")]
+       
+        public async Task<IActionResult> DeleteGlobalMenuItem(
+            int menuItemId,
+            [FromQuery] string? reason = null,
+            CancellationToken cancellationToken = default)
+        {
+            var (success, message) = await _adminServices.DeleteGlobalMenuItemAsync(menuItemId, reason, cancellationToken);
+            if (!success)
+                return BadRequest(new { success = false, message });
+
+            return Ok(new { success = true, message });
+        }
+
+        // ==================== CANTEEN SETTLEMENTS & PAYOUT PDF ====================
+        [HttpGet("settlements")]
+      
+        public async Task<IActionResult> GetCanteenSettlements(
+            [FromQuery] string? fromDate = null,
+            [FromQuery] string? toDate = null,
+            [FromQuery] int? canteenId = null,
+            CancellationToken cancellationToken = default)
+        {
+            var data = await _adminServices.GetCanteenSettlementsAsync(fromDate, toDate, canteenId, cancellationToken);
+            return Ok(new { success = true, data });
+        }
+
+        [HttpGet("settlements/export-pdf")]
+       
+        public async Task<IActionResult> ExportSettlementPdf(
+            [FromQuery] string? fromDate = null,
+            [FromQuery] string? toDate = null,
+            [FromQuery] int? canteenId = null,
+            CancellationToken cancellationToken = default)
+        {
+            var (pdfBytes, fileName) = await _adminServices.GenerateSettlementPdfAsync(fromDate, toDate, canteenId, cancellationToken);
+            return File(pdfBytes, "application/pdf", fileName);
+        }
 
     }
 }

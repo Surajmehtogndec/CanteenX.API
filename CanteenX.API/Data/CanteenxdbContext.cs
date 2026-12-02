@@ -31,6 +31,7 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
     public virtual DbSet<RefreshToken> RefreshTokens { get; set; }
     public virtual DbSet<SystemSetting> SystemSettings { get; set; }
     public virtual DbSet<AdminAuditLog> AdminAuditLogs { get; set; }
+    public virtual DbSet<UserPushSubscription> UserPushSubscriptions { get; set; }
 
 
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
@@ -541,6 +542,55 @@ public partial class CanteenxdbContext : IdentityDbContext<ApplicationUser>
             entity.HasIndex(e => e.UserRole, "IX_AdminAuditLogs_UserRole");
             entity.Property(e => e.UserRole).HasMaxLength(50).HasDefaultValue("Admin");
             entity.Property(e => e.CreatedAt).HasColumnType("datetime").HasDefaultValueSql("CURRENT_TIMESTAMP");
+        });
+        modelBuilder.Entity<UserPushSubscription>(entity =>
+        {
+            entity.HasKey(e => e.SubscriptionId)
+                .HasName("PRIMARY");
+
+            entity.ToTable("userpushsubscriptions");
+
+            entity.HasIndex(e => e.UserId, "IX_userpushsubscriptions_UserId");
+
+            entity.HasIndex(e => e.Endpoint, "IX_userpushsubscriptions_Endpoint")
+                .HasPrefixLength(255);
+
+            entity.Property(e => e.SubscriptionId)
+                .HasColumnType("int(11)");
+
+            entity.Property(e => e.UserId)
+                .IsRequired()
+                .HasMaxLength(255)
+                .UseCollation("utf8mb4_general_ci")
+                .HasCharSet("utf8mb4");
+
+            entity.Property(e => e.Endpoint)
+                .IsRequired()
+                .HasMaxLength(1000)
+                .UseCollation("utf8mb4_general_ci")
+                .HasCharSet("utf8mb4");
+
+            entity.Property(e => e.P256dh)
+                .IsRequired()
+                .HasMaxLength(500)
+                .UseCollation("utf8mb4_general_ci")
+                .HasCharSet("utf8mb4");
+
+            entity.Property(e => e.Auth)
+                .IsRequired()
+                .HasMaxLength(500)
+                .UseCollation("utf8mb4_general_ci")
+                .HasCharSet("utf8mb4");
+
+            entity.Property(e => e.CreatedAt)
+                .HasColumnType("datetime(6)")
+                .HasDefaultValueSql("CURRENT_TIMESTAMP(6)");
+
+            entity.HasOne(d => d.User)
+                .WithMany()
+                .HasForeignKey(d => d.UserId)
+                .OnDelete(DeleteBehavior.Cascade)
+                .HasConstraintName("FK_userpushsubscriptions_AspNetUsers_UserId");
         });
         OnModelCreatingPartial(modelBuilder);
     }
